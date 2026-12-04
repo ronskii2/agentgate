@@ -68,16 +68,34 @@ cd agentgate
 make build   # produces CGO-free static binary at bin/agentgate
 ```
 
-## Check your site in 5 seconds
+## Modular by design — start read-only, enable more later
 
-Before changing any config, run `agentgate audit` against any public URL to see what
-AI agents actually get from your site:
+Every layer (`content`, `mcp`, `x402`, `commerce`) is toggled independently in
+`agentgate.yaml`. You do **not** have to adopt payments or commerce to use AgentGate:
+
+| What you want to do | Modules to enable | Risk to existing traffic |
+| --- | --- | --- |
+| Add `/llms.txt`, `*.md` mirrors, `Accept: text/markdown` & MCP docs search to Nginx / Apache / WordPress | `content` + `mcp` (`sidecar`) | None — browsers stay on your origin |
+| Expose an OpenAPI REST API as paid MCP tools & HTTP x402 endpoints (USDC) | `mcp` + `x402` | None — paywall applies only to configured rules |
+| Add ACP (ChatGPT) & UCP (Google) checkout with Stripe SPT to WooCommerce or a custom backend | `commerce` (+ optional `content`/`mcp`) | Isolated under `/acp/*`, `/ucp/*`, `/.well-known/*` |
+| Sell digital downloads directly to agents with Stripe or x402 | `commerce` (`driver: digital`) + `mcp` | Isolated endpoints; 0% marketplace fees |
+
+## Live demo & 5-second site audit
+
+**Live in production (read-only `content` + `mcp` sidecar behind Nginx + Cloudflare):**
+
+- [`https://x-mathai.com/llms.txt`](https://x-mathai.com/llms.txt) — 197 pages indexed in 0.8 s, `100/100` docs readiness (up from `38/100`)
+- [`https://x-mathai.com/riemann-hypothesis.md`](https://x-mathai.com/riemann-hypothesis.md) — `text/markdown` mirror with offline `o200k_base` token estimate (`1,349` tokens vs `21.4 KB` HTML)
+- `https://x-mathai.com/mcp` — live Streamable HTTP MCP server (`search_docs`, `get_doc`)
+
+Before changing any config on your own site, run `agentgate audit` (human output or `--json` for agents):
 
 ```sh
 agentgate audit https://yoursite.com --profile docs      # or: api | store | wordpress
+agentgate audit https://yoursite.com --profile docs --json
 ```
 
-Real run against `https://caddyserver.com/` (`docs` profile):
+Sample run against `https://caddyserver.com/` (`docs` profile):
 
 - **Audit result:** `26/100` — HTTPS passes, while `/llms.txt`, `Accept: text/markdown`,
   and `/mcp` return `404` (commerce checks are marked `n/a` and not penalized).
@@ -90,11 +108,10 @@ Real run against `https://caddyserver.com/` (`docs` profile):
 ## Quick start
 
 ```sh
-agentgate init --domain shop.example.com --profile wordpress   # writes agentgate.yaml
-$EDITOR agentgate.yaml                                          # merchant profile, pay_to
+agentgate init --domain shop.example.com --profile docs --mode sidecar --server nginx
 agentgate validate --config agentgate.yaml
-agentgate run --config agentgate.yaml                           # binds :80/:443, gets certificates
-agentgate audit https://shop.example.com
+agentgate run --config agentgate.yaml
+agentgate audit https://shop.example.com --profile docs
 ```
 
 Operator guides: [`front_proxy` mode](docs/operator-front-proxy.md) (AgentGate is the
@@ -103,20 +120,23 @@ Nginx, Apache or LiteSpeed). Ready-made test beds live in [`examples/`](examples
 
 ## Set up with your AI coding agent
 
-You can hand this prompt directly to Claude Code, Codex, Cursor, or another coding agent
-to audit your site, configure AgentGate, and walk you through external merchant
-registration (Stripe restricted keys, OpenAI/Stripe ACP, Google Merchant Center UCP):
+Every AgentGate command is **non-interactive** with deterministic exit codes and `--json`
+audit output. This repository also ships an agent index ([`llms.txt`](llms.txt)) and a
+ready-to-use Agent Skill ([`skills/agentgate/SKILL.md`](skills/agentgate/SKILL.md)).
+
+To let Claude Code, Codex, Cursor, or another agent set it up for you, edit only the first
+two lines below and paste the block:
 
 ```text
-Set up AgentGate (https://github.com/ronskii2/agentgate) for my site <https://YOUR-DOMAIN>:
-1. Run `agentgate audit https://YOUR-DOMAIN --profile <docs|api|store|wordpress>` and summarize what is missing.
-2. Choose `front_proxy` or `sidecar` (Nginx / Apache / LiteSpeed) to match my hosting stack, run `agentgate init`, and generate `agentgate.yaml` plus any sidecar snippets.
-3. Configure secrets strictly through environment variables (never put API keys or wallet keys into YAML or git), then run `agentgate validate --config agentgate.yaml` until there are zero errors.
-4. Walk me step-by-step through the merchant onboarding checklists that require my account:
-   - Stripe: create a restricted key (`rk_live_*` / `rk_test_*`) with Payment Intents (write), Charges & Refunds (write), and Shared Payment Tokens (read).
-   - ACP (ChatGPT Instant Checkout): prepare the merchant profile, `/_agentgate/feeds/acp.ndjson.gz` feed URL, and `/acp/*` endpoints for the OpenAI/Stripe merchant application.
-   - UCP (Google Shopping): verify `/.well-known/ucp` and `/.well-known/jwks.json`, then guide me to link the store in Google Merchant Center.
-   - x402 (if enabled): verify my non-custodial EVM `pay_to` wallet address, facilitator credentials, and `dry_run: false` cutover.
+My site: https://YOUR-DOMAIN.com
+Modules I want: read-only content + MCP (or add: x402, commerce/woocommerce, commerce/digital)
+
+Use AgentGate (https://github.com/ronskii2/agentgate) and follow skills/agentgate/SKILL.md to set it up for my site above:
+1. Run `agentgate audit <my site> --json` and summarize what is missing.
+2. Only enable the modules I listed above (keep unused modules disabled; start in `sidecar` mode if Nginx/Apache/LiteSpeed already serves my site so human browser traffic is untouched).
+3. Generate `agentgate.yaml` and any web-server snippets with `agentgate init`, keep all secrets strictly in environment variables (never in YAML or git), and run `agentgate validate` until there are zero errors.
+4. Start AgentGate, run `agentgate sync`, verify locally before reloading the web server, and confirm the live endpoints (`/llms.txt`, `.md`, `Accept: text/markdown`, `/mcp`).
+5. Only if I enabled payments or commerce, walk me step-by-step through the external account steps I need to complete (Stripe restricted key permissions, OpenAI/Stripe ACP feed submission, Google Merchant Center UCP link, or x402 `pay_to` wallet).
 ```
 
 ## Commands

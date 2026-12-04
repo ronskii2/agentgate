@@ -1,0 +1,32 @@
+# AgentGate
+
+> Open-source, CGO-free Caddy v2 gateway for the agentic web. Sit one static binary in front of any website, store, or REST API (front_proxy or Nginx/Apache/LiteSpeed sidecar) to expose modular /llms.txt, *.md mirrors, Accept: text/markdown, MCP (Streamable HTTP + OpenAPI tools), non-custodial x402 USDC paywalls, and ACP/UCP commerce — zero backend changes, zero LLM calls.
+
+Install: `brew install ronskii2/tap/agentgate` or `docker pull ghcr.io/ronskii2/agentgate:latest`.
+All CLI commands are non-interactive; `agentgate audit <url> --json` outputs machine-readable readiness checks.
+
+## Live Demo
+
+- [XMath AI /llms.txt](https://x-mathai.com/llms.txt): Production AgentGate sidecar behind Nginx + Cloudflare (197 pages indexed, 100/100 docs readiness).
+- [XMath AI Markdown mirror](https://x-mathai.com/riemann-hypothesis.md): Deterministic Readability + CommonMark conversion with offline o200k_base token count header.
+- [XMath AI MCP endpoint](https://x-mathai.com/mcp): Live read-only Streamable HTTP MCP server (`search_docs`, `get_doc`).
+
+## Agent Setup Skill
+
+- [AgentGate Setup Skill](https://raw.githubusercontent.com/ronskii2/agentgate/main/skills/agentgate/SKILL.md): Step-by-step non-interactive procedure for AI coding agents (Claude Code, Codex, Cursor) to audit a site, choose modules, configure AgentGate, validate, and guide merchant onboarding.
+
+## Documentation
+
+- [README](https://raw.githubusercontent.com/ronskii2/agentgate/main/README.md): Overview, modular quick start, live demo, commands, honest boundaries, and benchmarks.
+- [Front Proxy Operator Guide](https://raw.githubusercontent.com/ronskii2/agentgate/main/docs/operator-front-proxy.md): Running AgentGate as the public HTTPS/HTTP3 web server (including native `php_fastcgi`).
+- [Sidecar Operator Guide](https://raw.githubusercontent.com/ronskii2/agentgate/main/docs/operator-sidecar.md): Running AgentGate next to Nginx, Apache, or LiteSpeed with zero impact on human browser traffic.
+- [Signed Webhook Commerce Driver](https://raw.githubusercontent.com/ronskii2/agentgate/main/docs/drivers/webhook.md): Connecting any custom backend to ACP/UCP checkout via signed webhooks.
+- [Product and Architecture Specification](https://raw.githubusercontent.com/ronskii2/agentgate/main/docs/SPEC.md): Full v1.0 specification and engineering axioms.
+- [Security Policy](https://raw.githubusercontent.com/ronskii2/agentgate/main/SECURITY.md): Non-custodial threat model, PII scrubbing, and vulnerability reporting.
+
+## Examples
+
+- [01 — API with OpenAPI -> MCP + x402](https://github.com/ronskii2/agentgate/tree/main/examples/01-api-x402): Expose a REST API as MCP tools and HTTP x402 paid routes.
+- [02 — WooCommerce + Stripe ACP/UCP](https://github.com/ronskii2/agentgate/tree/main/examples/02-woocommerce-full): Local WordPress + WooCommerce + Stripe test bed.
+- [03 — Docs Sidecar behind Nginx](https://github.com/ronskii2/agentgate/tree/main/examples/03-docs-sidecar-nginx): Read-only Content + MCP sidecar snippet for Nginx.
+- [04 — Digital Catalog Store](https://github.com/ronskii2/agentgate/tree/main/examples/04-digital-store): Digital downloads sold via MCP + x402 or Stripe.
