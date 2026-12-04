@@ -1,9 +1,13 @@
 package e2e
 
 import (
+	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const contentSite = `content:
@@ -197,4 +201,111 @@ func TestRealProxyLoopIsBroken(t *testing.T) {
 	if resp.StatusCode != http.StatusLoopDetected {
 		t.Fatalf("the loop must end in 508, got %d", resp.StatusCode)
 	}
+}
+
+// Apache/LiteSpeed-style sidecar: the web server proxies every agent path to
+// AgentGate unless the request carries the internal bypass token. AgentGate's own
+// origin requests must carry it, so content sync and pass-through never loop.
+func TestApacheStyleBypassToken(t *testing.T) {
+	const token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	o := NewOrigin(t)
+	var gw *Gateway
+	forwarded := 0
+	inner := o.Server.Config.Handler
+	o.Server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-AgentGate-Internal-Bypass") == token {
+			inner.ServeHTTP(w, r)
+			return
+		}
+		// Emulates: RewriteRule ... http://127.0.0.1:8787%{REQUEST_URI} [P]
+		forwarded++
+		req, _ := http.NewRequest(r.Method, "http://"+gw.Addr+r.URL.RequestURI(), nil)
+		req.Host = gw.Host
+		for k, v := range r.Header {
+			req.Header[k] = v
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			http.Error(w, err.Error(), 502)
+			return
+		}
+		defer resp.Body.Close()
+		for k, v := range resp.Header {
+			w.Header()[k] = v
+		}
+		w.WriteHeader(resp.StatusCode)
+		io.Copy(w, resp.Body)
+	})
+	gw = StartWith(t, o.URL, contentSite, func(dir string) {
+		os.WriteFile(filepath.Join(dir, "internal-bypass.token"), []byte(token+"\n"), 0o600)
+	})
+	gw.Sync()
+	if forwarded != 0 {
+		t.Fatalf("AgentGate's sync requests were routed back to AgentGate %d times", forwarded)
+	}
+	resp, body := gw.Get("/docs/intro.md", nil)
+	if resp.StatusCode != 200 || !strings.Contains(body, "zebrafish") {
+		t.Fatalf("mirror through sidecar: %d", resp.StatusCode)
+	}
+	// A pass-through request (real file) reaches the origin with the token.
+	resp, body = gw.Get("/CHANGELOG.md", nil)
+	if resp.StatusCode != 200 || body != "# Changelog from origin\n" || forwarded != 0 {
+		t.Fatalf("pass-through: %d %q forwarded=%d", resp.StatusCode, body, forwarded)
+	}
+	if got := o.Last("/CHANGELOG.md").Header.Get("X-Agentgate-Internal-Bypass"); got != token {
+		t.Fatalf("origin request must carry the bypass token, got %q", got)
+	}
+}
+
+// front_proxy: indexed HTML pages advertise their Markdown alternative (SPEC §3.1),
+// and bot traffic on HTML pages is recorded as html_pass telemetry.
+func TestLinkHeaderAndTelemetry(t *testing.T) {
+	o := NewOrigin(t)
+	g := Start(t, o.URL, contentSite)
+	g.Sync()
+	g.Site().Global.Mode = "front_proxy" // the Link header is only emitted in front_proxy mode
+	defer func() { g.Site().Global.Mode = "sidecar" }()
+	resp, _ := g.Get("/docs/intro", map[string]string{"User-Agent": "Mozilla/5.0 (compatible; ClaudeBot/1.0)"})
+	if got := resp.Header.Get("Link"); got != `</docs/intro.md>; rel="alternate"; type="text/markdown"` {
+		t.Fatalf("Link header = %q", got)
+	}
+	resp, _ = g.Get("/blog/unknown-page", nil)
+	if resp.Header.Get("Link") != "" {
+		t.Fatal("non-indexed pages must not advertise a mirror")
+	}
+	g.Get("/docs/intro.md", map[string]string{"User-Agent": "GPTBot/1.2"})
+	g.Get("/docs/intro", map[string]string{"User-Agent": "Mozilla/5.0 (Macintosh) Chrome/150"})
+	g.Site().Telemetry.Flush()
+	waitFor(t, func() bool {
+		g.Site().Telemetry.Flush()
+		var n int
+		g.Site().DB.QueryRow(`SELECT count(*) FROM agent_events`).Scan(&n)
+		return n >= 2
+	})
+	var proto, agent string
+	var saved int
+	g.Site().DB.QueryRow(`SELECT protocol, agent_id, html_bytes_saved FROM agent_events WHERE agent_id = 'GPTBot'`).Scan(&proto, &agent, &saved)
+	if proto != "markdown" || saved <= 0 {
+		t.Errorf("markdown event: %s %s %d", proto, agent, saved)
+	}
+	g.Site().DB.QueryRow(`SELECT protocol FROM agent_events WHERE agent_id = 'ClaudeBot'`).Scan(&proto)
+	if proto != "html_pass" {
+		t.Errorf("html_pass event: %q", proto)
+	}
+	var humans int
+	g.Site().DB.QueryRow(`SELECT count(*) FROM agent_events WHERE agent_id = 'unknown' AND protocol = 'html_pass'`).Scan(&humans)
+	if humans != 0 {
+		t.Errorf("human page views must not be recorded: %d", humans)
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	for i := 0; i < 100; i++ {
+		if cond() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("condition not met")
 }

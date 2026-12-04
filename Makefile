@@ -20,10 +20,12 @@ build:
 
 ## Must pass without network access or external secrets (SPEC §8.2.1).
 test:
+	$(GO) vet ./...
 	$(GO) test ./...
 
+## Runs every test inside a network namespace with loopback only (SPEC §8.2.1).
 conformance-offline: specs-verify
-	$(GO) test -tags conformance_offline ./...
+	./scripts/offline.sh $(GO) test -count=1 ./...
 
 ## Release gate (SPEC §8.2.2): refuses to "pass" when live credentials are missing.
 conformance-live:

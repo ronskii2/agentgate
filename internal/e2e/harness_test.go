@@ -48,7 +48,16 @@ func freePort(t *testing.T) int {
 // {{DATA}} are replaced.
 func Start(t *testing.T, upstreamURL, siteYAML string) *Gateway {
 	t.Helper()
+	return StartWith(t, upstreamURL, siteYAML, nil)
+}
+
+// StartWith is Start with a hook that runs on the data directory before startup.
+func StartWith(t *testing.T, upstreamURL, siteYAML string, prepare func(dataDir string)) *Gateway {
+	t.Helper()
 	dir := t.TempDir()
+	if prepare != nil {
+		prepare(dir)
+	}
 	port := freePort(t)
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	host := "shop.example.test"

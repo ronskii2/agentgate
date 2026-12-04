@@ -66,7 +66,7 @@ var SensitiveResponseHeaders = []string{
 
 // Build renders the Caddyfile, adapts it and attaches the agentgate app.
 func Build(cfg *config.Config) ([]byte, []caddyconfig.Warning, error) {
-	cf := Caddyfile(cfg)
+	cf := string(caddyfile.Format([]byte(Caddyfile(cfg))))
 	adapter := caddyconfig.GetAdapter("caddyfile")
 	if adapter == nil {
 		return nil, nil, fmt.Errorf("caddyfile adapter is not registered")
@@ -211,4 +211,3 @@ func SortedDomains(cfg *config.Config) []string {
 	return out
 }
 
-var _ = caddyfile.Tokenize

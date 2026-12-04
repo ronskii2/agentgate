@@ -55,35 +55,35 @@ Legend: `[ ]` not started · `[~]` in progress · `[x]` done with evidence · `[
 
 | ID | Requirement | SPEC | Evidence |
 | --- | --- | --- | --- |
-| [ ] P1.1 | `cmd/agentgate` builds a custom Caddy v2 with built-in modules, `CGO_ENABLED=0` | §2.1, §7.3 | |
-| [ ] P1.2 | `agentgate.yaml` config adapter producing Caddy JSON; full schema of §6 parsed | §6 | |
-| [ ] P1.3 | `upstream` (HTTP) and `upstream_fastcgi` + `document_root` (`php_fastcgi`) | §3.1, §6 | |
-| [ ] P1.4 | Multi-domain: many `sites` in one process, isolated per `site_id` | §1.1, §4 | |
-| [ ] P1.5 | `mode: front_proxy` and `mode: sidecar` (`sidecar_listen`) | §3.1 | |
-| [ ] P1.6 | `trusted_proxies` honored for real client IP | §5.1, §6 | |
-| [ ] P1.7 | Sidecar generator: `agentgate init --mode sidecar --server nginx` → `nginx-agentgate.conf` with `listen 127.0.0.1:8089`, no divert to `:8787`, `map $http_accept`, `CDN-Cache-Control: no-store` | §3.2.1 | |
-| [ ] P1.8 | Apache 2.4+ → `apache-agentgate.conf` (`mod_rewrite` + `mod_proxy_http`) with `RewriteCond %{HTTP:X-AgentGate-Internal-Bypass} !=<random_local_token>` | §3.2.1 | |
-| [ ] P1.9 | LiteSpeed/OpenLiteSpeed → `litespeed-agentgate.conf`, same bypass condition | §3.2.1 | |
-| [ ] P1.10 | Outgoing upstream requests carry `Via: 1.1 agentgate` + incremented `X-AgentGate-Hop` (+ bypass token in sidecar) | §3.2.2 | |
-| [ ] P1.11 | Incoming `X-AgentGate-Hop >= 2` → `508 Loop Detected` + remediation log line | §3.2.2, §8.2 | |
-| [ ] P1.12 | Sidecar: `*.md` cache miss (`404`) falls back to the main server | §3.1 | |
-| [ ] P1.13 | SQLite per `site_id`, schema exactly as §4 (all 11 groups of tables, indexes, triggers) | §4 | |
-| [ ] P1.14 | PRAGMAs: WAL, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000`, `secure_delete=ON` on every connection | §2.5, §4 | |
-| [ ] P1.15 | FTS5 external-content tables use `id INTEGER PRIMARY KEY`; search survives `VACUUM` (test) | §4, §8.2 | |
-| [ ] P1.16 | Lazy SQLite opening per site, shared pools (memory budget) | §8.1 | |
-| [ ] P1.17 | `netguard`: SSRF-safe `net.Dialer` blocking private IP ranges for all client-influenced outbound requests | §5.1.5, §7.3 | |
-| [ ] P1.18 | Content sync from `sitemap_url` every `docs_sync_interval`, honoring `exclude_paths` | §6 | |
-| [ ] P1.19 | HTML → Markdown via go-readability + html-to-markdown, deterministic | §2.2, §7.1 | |
-| [ ] P1.20 | CSR/SPA detector → `render_status = 'csr_empty_shell'`, excluded from output; `parse_error` handled | §5.2 | |
-| [ ] P1.21 | `/llms.txt`, `/llms-full.txt` (capped at `max_full_bytes`, 2 MiB), `/llms-{section}.txt` | §1, §5.2 | |
-| [ ] P1.22 | `GET /x.md` served from SQLite only if `/x` exists with `render_status='ok'` and `is_native_md=0`; otherwise pass-through (test with upstream `CHANGELOG.md`) | §5.2, §8.2 | |
-| [ ] P1.23 | `*.md` mirrors and `?_format=md` carry `X-Robots-Tag: noindex, nofollow` | §5.2 | |
-| [ ] P1.24 | `Accept: text/markdown` on regular URLs → `Cache-Control: private, no-store`, `CDN-Cache-Control: no-store`, `Vary: Accept` | §5.2 | |
-| [ ] P1.25 | `Link` header advertising the Markdown alternative (front_proxy) | §3.1 | |
-| [ ] P1.26 | Offline `o200k_base` tokenizer (embedded); `X-Estimated-Tokens: <n>; tokenizer="o200k_base"`; docs state it is approximate for non-OpenAI models | §5.2 | |
-| [ ] P1.27 | Offline test: tokenizer and validators make no network calls | §2.4, §8.2 | |
-| [ ] P1.28 | `html_pass` bot telemetry into `agent_events` (front_proxy only), `retention_days` | §3.1, §4.11, §6 | |
-| [ ] P1.29 | `make test`, `make conformance-offline` skeleton running without network | §8.2 | |
+| [x] P1.1 | `cmd/agentgate` builds a custom Caddy v2 with built-in modules, `CGO_ENABLED=0` | §2.1, §7.3 | `cmd/agentgate/main.go`; `make build` (CGO_ENABLED=0, `-trimpath -s -w`) |
+| [x] P1.2 | `agentgate.yaml` config adapter producing Caddy JSON; full schema of §6 parsed | §6 | `internal/config/*`, `internal/adapter/adapter.go`; `config_test.go:TestReferenceConfigParses` (verbatim §6 YAML) |
+| [x] P1.3 | `upstream` (HTTP) and `upstream_fastcgi` + `document_root` (`php_fastcgi`) | §3.1, §6 | `adapter.writeOrigin`; `adapter_test.go:TestFrontProxyFastCGI` |
+| [x] P1.4 | Multi-domain: many `sites` in one process, isolated per `site_id` | §1.1, §4 | `gateway/app.go` (site map), `store.Manager` (file per site); `adapter_test.go:TestMultipleSitesOneProcess`, duplicate-domain check in `config/validate.go` |
+| [x] P1.5 | `mode: front_proxy` and `mode: sidecar` (`sidecar_listen`) | §3.1 | `adapter.Caddyfile`; `adapter_test.go:TestSidecarBindsLoopbackWithoutTLS`, `config_test.go:TestFastCGIOnlyInFrontProxy` |
+| [x] P1.6 | `trusted_proxies` honored for real client IP | §5.1, §6 | Caddyfile `trusted_proxies static` + `client_ip_headers`; `gateway.clientIP` uses Caddy `client_ip`; `adapter_test.go:TestFrontProxyFastCGI` |
+| [x] P1.7 | Sidecar generator: `agentgate init --mode sidecar --server nginx` → `nginx-agentgate.conf` with `listen 127.0.0.1:8089`, no divert to `:8787`, `map $http_accept`, `CDN-Cache-Control: no-store` | §3.2.1 | `internal/sidecar`; `sidecar_test.go:TestNginxDedicatedListenerNeverForwards`, `TestNginxSyntax` (real `nginx -t`) |
+| [x] P1.8 | Apache 2.4+ → `apache-agentgate.conf` (`mod_rewrite` + `mod_proxy_http`) with `RewriteCond %{HTTP:X-AgentGate-Internal-Bypass} !=<random_local_token>` | §3.2.1 | `sidecar_test.go:TestRewriteRulesAlwaysCheckBypassToken`, `TestRegexAlternationMatchesAgentPaths` |
+| [x] P1.9 | LiteSpeed/OpenLiteSpeed → `litespeed-agentgate.conf`, same bypass condition | §3.2.1 | same tests (litespeed variant); External App instructions in the snippet |
+| [x] P1.10 | Outgoing upstream requests carry `Via: 1.1 agentgate` + incremented `X-AgentGate-Hop` (+ bypass token in sidecar) | §3.2.2 | `upstream.Tag`; `e2e/content_test.go:TestContentLayer/origin_requests_are_tagged`, `TestApacheStyleBypassToken` |
+| [x] P1.11 | Incoming `X-AgentGate-Hop >= 2` → `508 Loop Detected` + remediation log line | §3.2.2, §8.2 | `gateway/handler.go` loop breaker; `e2e:TestLoopDetected`, `TestRealProxyLoopIsBroken` |
+| [x] P1.12 | Sidecar: `*.md` cache miss (`404`) falls back to the main server | §3.1 | non-indexed `.md` passes to the origin (`handler.serveContent`); `e2e:TestContentLayer/genuine_upstream_md_passes_through` (sidecar mode) |
+| [x] P1.13 | SQLite per `site_id`, schema exactly as §4 (all 11 groups of tables, indexes, triggers) | §4 | `store/schema_v1.sql` (copied from §4, D1); `store_test.go` |
+| [x] P1.14 | PRAGMAs: WAL, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000`, `secure_delete=ON` on every connection | §2.5, §4 | `store.DSN` `_pragma` on every connection; `store_test.go:TestPragmasOnEveryConnection` |
+| [x] P1.15 | FTS5 external-content tables use `id INTEGER PRIMARY KEY`; search survives `VACUUM` (test) | §4, §8.2 | `store_test.go:TestFTSSurvivesVacuum`, `TestOffersFTSAndVacuum` |
+| [x] P1.16 | Lazy SQLite opening per site, shared pools (memory budget) | §8.1 | `store.Manager.Get` opens a site DB on first use; shared process-wide across reloads (`gateway.storeManager`). Memory budget measured in P4.10 |
+| [x] P1.17 | `netguard`: SSRF-safe `net.Dialer` blocking private IP ranges for all client-influenced outbound requests | §5.1.5, §7.3 | `internal/netguard`; `netguard_test.go` (private ranges, loopback dial blocked, https only) |
+| [x] P1.18 | Content sync from `sitemap_url` every `docs_sync_interval`, honoring `exclude_paths` | §6 | `content/sync.go`; `e2e:TestContentLayer` (sitemap index, foreign hosts and `exclude_paths` skipped) |
+| [x] P1.19 | HTML → Markdown via go-readability + html-to-markdown, deterministic | §2.2, §7.1 | `content/convert.go`; `content_test.go:TestConvertArticle` (determinism) |
+| [x] P1.20 | CSR/SPA detector → `render_status = 'csr_empty_shell'`, excluded from output; `parse_error` handled | §5.2 | `content.looksLikeCSRShell`; `content_test.go:TestCSRShellDetection`, `e2e:TestContentLayer/csr_shell_excluded` |
+| [x] P1.21 | `/llms.txt`, `/llms-full.txt` (capped at `max_full_bytes`, 2 MiB), `/llms-{section}.txt` | §1, §5.2 | `content/llms.go`; `e2e:TestContentLayer/llms.txt`, `/llms-full_and_sections`, `llms_test.go:TestLLMSFullIsCapped` |
+| [x] P1.22 | `GET /x.md` served from SQLite only if `/x` exists with `render_status='ok'` and `is_native_md=0`; otherwise pass-through (test with upstream `CHANGELOG.md`) | §5.2, §8.2 | `content.ResolveMirror`; `e2e:TestContentLayer/md_mirror`, `/genuine_upstream_md_passes_through` |
+| [x] P1.23 | `*.md` mirrors and `?_format=md` carry `X-Robots-Tag: noindex, nofollow` | §5.2 | `content.WriteMarkdown` (VariantMirror); `e2e:TestContentLayer/md_mirror`, `/format_query` |
+| [x] P1.24 | `Accept: text/markdown` on regular URLs → `Cache-Control: private, no-store`, `CDN-Cache-Control: no-store`, `Vary: Accept` | §5.2 | `content.WriteMarkdown` (VariantNegotiated); `e2e:TestContentLayer/accept_negotiation_is_never_cacheable` |
+| [x] P1.25 | `Link` header advertising the Markdown alternative (front_proxy) | §3.1 | `handler.serveContent`; `e2e:TestLinkHeaderAndTelemetry` |
+| [x] P1.26 | Offline `o200k_base` tokenizer (embedded); `X-Estimated-Tokens: <n>; tokenizer="o200k_base"`; docs state it is approximate for non-OpenAI models | §5.2 | `internal/tokenizer` (embedded vocabulary); `tokenizer_test.go`; approximation note in README |
+| [x] P1.27 | Offline test: tokenizer and validators make no network calls | §2.4, §8.2 | `scripts/offline.sh` (netns with loopback only, GOPROXY=off); `make conformance-offline` |
+| [x] P1.28 | `html_pass` bot telemetry into `agent_events` (front_proxy only), `retention_days` | §3.1, §4.11, §6 | `internal/telemetry`, `handler.record`; `e2e:TestLinkHeaderAndTelemetry` |
+| [x] P1.29 | `make test`, `make conformance-offline` skeleton running without network | §8.2 | `Makefile` targets `test`, `conformance-offline` |
 
 ## Phase 2 — Access matrix, botauth, x402, MCP (SPEC §7.3)
 
@@ -188,4 +188,5 @@ Legend: `[ ]` not started · `[~]` in progress · `[x]` done with evidence · `[
 
 | Phase | Closed on | Commit | Notes |
 | --- | --- | --- | --- |
-| 0 | 2026-12-04 | see git log ("Close Phase 0") | All P0 items done; differences recorded in `SPEC_LOCK_NOTES.md` |
+| 0 | 2026-12-04 | 7d1ec3d | All P0 items done; differences recorded in `SPEC_LOCK_NOTES.md` |
+| 1 | 2026-12-04 | see git log ("Close Phase 1") | All P1 items done; `make conformance-offline` green |

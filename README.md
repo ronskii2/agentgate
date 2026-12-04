@@ -22,6 +22,12 @@ backend:
 See [`docs/SPEC.md`](docs/SPEC.md) for the full specification and
 [`docs/PHASES.md`](docs/PHASES.md) for implementation progress.
 
+## Token estimates
+
+Markdown responses carry `X-Estimated-Tokens: <n>; tokenizer="o200k_base"`. The count
+uses the OpenAI `o200k_base` vocabulary embedded in the binary (no network access).
+For models outside the OpenAI family it is an approximation.
+
 ## Honest boundaries
 
 - Implementing ACP/UCP covers the technical protocol requirements. A native buy button
