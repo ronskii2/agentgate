@@ -85,6 +85,9 @@ func newLayer(_ caddy.Context, s *gateway.Site) (gateway.Layer, error) {
 	}
 	if s.Cfg.Commerce.Enabled {
 		l.addBuiltinCatalog()
+		if s.Cfg.Commerce.HasProtocol("mcp") {
+			l.addCommerceTools()
+		}
 	}
 	if spec := l.cfg.OpenAPISpec; spec != "" && !isURL(spec) {
 		b, err := os.ReadFile(spec)

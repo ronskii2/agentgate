@@ -9,20 +9,12 @@ import (
 	"github.com/ronskii2/agentgate/internal/store"
 )
 
-// RunCollectors runs the x402 parts of the SPEC §5.6 workers: the stale lease
-// reaper (expired verifying receipts → aborted, stuck settling/pending receipts are
-// reconciled with the facilitator) and the voucher collector (expired vouchers →
-// refund_ledger).
+// RunCollectors runs the x402 parts of the SPEC §5.6 workers once (the site's
+// worker scheduler runs them through gateway.Site.AddWorker).
 func (e *Engine) RunCollectors(ctx context.Context) {
-	if err := e.ReapLeases(ctx); err != nil && ctx.Err() == nil {
-		e.Log.Warn("x402: lease reaper failed", zap.Error(err))
-	}
+	_ = e.ReapLeases(ctx)
 	e.ReconcilePending(ctx)
-	if n, err := e.ExpireVouchers(ctx); err != nil && ctx.Err() == nil {
-		e.Log.Warn("x402: voucher collector failed", zap.Error(err))
-	} else if n > 0 {
-		e.Log.Info("x402: expired retry vouchers moved to the refund ledger", zap.Int("count", n))
-	}
+	_, _ = e.ExpireVouchers(ctx)
 }
 
 // ReapLeases aborts receipts whose verification lease expired (a crash between

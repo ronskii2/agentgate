@@ -37,6 +37,8 @@ type Site struct {
 	Telemetry   *telemetry.Recorder
 	Layers      []Layer
 
+	workers workerSet
+
 	syncMu sync.Mutex
 }
 
@@ -96,6 +98,7 @@ func newSite(ctx caddy.Context, log *zap.Logger, g *config.Global, sc *config.Si
 		}
 	}
 	s.Telemetry = telemetry.NewRecorder(db, log)
+	s.registerCoreWorkers()
 	for _, f := range layerFactories {
 		l, err := f(ctx, s)
 		if err != nil {
@@ -183,6 +186,12 @@ func (s *Site) startWorkers(ctx context.Context, wg *sync.WaitGroup) {
 	for _, l := range s.Layers {
 		l.Start(ctx, wg)
 	}
+	// SPEC §5.6: system workers run immediately at start and then every 60 s.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		every(ctx, WorkerInterval, 0, func() { s.RunWorkers(ctx) })
+	}()
 }
 
 func (s *Site) close() {

@@ -51,6 +51,19 @@ func init() {
 			return nil, fmt.Errorf("site %s: %w", s.ID, err)
 		}
 		engines.Store(s, e)
+		// SPEC §5.6: x402 parts of the system workers.
+		s.AddWorker(gateway.WorkerStaleLeaseReaper, "x402", func(ctx context.Context) error {
+			err := e.ReapLeases(ctx)
+			e.ReconcilePending(ctx)
+			return err
+		})
+		s.AddWorker(gateway.WorkerSessionVoucherGC, "x402", func(ctx context.Context) error {
+			n, err := e.ExpireVouchers(ctx)
+			if n > 0 {
+				e.Log.Info("x402: expired retry vouchers moved to the refund ledger", zap.Int("count", n))
+			}
+			return err
+		})
 		return &Layer{e: e, site: s}, nil
 	})
 }
@@ -69,11 +82,6 @@ func (l *Layer) Priority() int { return Priority }
 
 // Start launches the x402 collectors (SPEC §5.6): immediately and every 60 seconds.
 func (l *Layer) Start(ctx context.Context, wg *sync.WaitGroup) {
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		gateway.Every(ctx, time.Minute, 0, func() { l.e.RunCollectors(ctx) })
-	}()
 }
 
 // Close implements gateway.Layer.

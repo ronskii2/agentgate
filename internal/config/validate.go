@@ -274,6 +274,21 @@ func validateCommerce(is *Issues, p string, s *Site) {
 		if !strings.HasPrefix(cm.ACP.FeedExportPath, "/") {
 			is.errf("%s: commerce.acp.feed_export_path must start with /", p)
 		}
+		if cm.ACP.WebhookURL != "" && (!isWebhookURL(cm.ACP.WebhookURL) || cm.ACP.WebhookSecretEnv == "") {
+			is.errf("%s: commerce.acp.webhook_url must be an https URL (http only for loopback) and needs commerce.acp.webhook_secret_env (ACP Merchant-Signature)", p)
+		}
+		if cm.ACP.WebhookURL == "" && cm.Driver != DriverJSONLD {
+			is.warnf("%s: commerce.acp.webhook_url is empty; ACP platforms will not receive order_create/order_update events", p)
+		}
+	}
+	if cm.HasProtocol("ucp") && cm.Driver != DriverJSONLD && len(s.Identity.TrustedKeyDirectories) == 0 && len(cm.UCP.TrustedPlatformKeys) == 0 {
+		is.warnf("%s: UCP is enabled but no platform is trusted (identity.trusted_key_directories / commerce.ucp.trusted_platform_keys); every UCP call is refused with profile_not_trusted", p)
+	}
+	if cm.UCP.WebhookURL != "" && !isWebhookURL(cm.UCP.WebhookURL) {
+		is.errf("%s: commerce.ucp.webhook_url must be an https URL (http only for loopback)", p)
+	}
+	if id := cm.Stripe.AccountID; id != "" && !strings.HasPrefix(id, "acct_") {
+		is.errf("%s: commerce.stripe.account_id must look like acct_...", p)
 	}
 	if cm.HasProtocol("ucp") && cm.Driver != DriverJSONLD && s.Identity.UCPSigningKeyFile == "" {
 		is.errf("%s: identity.ucp_signing_key_file is required when UCP is enabled", p)
@@ -288,6 +303,17 @@ func validateCommerce(is *Issues, p string, s *Site) {
 			is.errf("%s: commerce.stripe.api_version_header is required (pinned Stripe API version)", p)
 		}
 	}
+}
+
+// isWebhookURL accepts https URLs and plain http to loopback hosts (local test
+// receivers).
+func isWebhookURL(v string) bool {
+	u, err := url.Parse(v)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	h := u.Hostname()
+	return u.Scheme == "https" || (u.Scheme == "http" && (h == "127.0.0.1" || h == "localhost" || h == "::1"))
 }
 
 func isHTTPSURL(v string) bool {

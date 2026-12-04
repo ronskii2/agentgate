@@ -57,11 +57,12 @@ var SensitiveRequestHeaders = []string{
 	"Authorization", "Proxy-Authorization", "Cookie",
 	"Payment-Signature", "X-Payment", "Signature", "Signature-Input",
 	"Agentgate-Retry-Voucher", "X-Wc-Webhook-Signature", "Stripe-Signature",
+	"Merchant-Signature", "Agentgate-Signature", "X-Api-Key", "Cart-Token",
 }
 
 // SensitiveResponseHeaders are removed from access logs.
 var SensitiveResponseHeaders = []string{
-	"Set-Cookie", "Payment-Response", "X-Payment-Response", "Payment-Required", "Agentgate-Retry-Voucher",
+	"Set-Cookie", "Payment-Response", "X-Payment-Response", "Payment-Required", "Agentgate-Retry-Voucher", "Cart-Token",
 }
 
 // Build renders the Caddyfile, adapts it and attaches the agentgate app.
@@ -169,7 +170,7 @@ func writeSite(b *strings.Builder, cfg *config.Config, s *config.Site) {
 	for _, h := range SensitiveResponseHeaders {
 		fmt.Fprintf(b, "\t\t\t\tresp_headers>%s delete\n", h)
 	}
-	b.WriteString("\t\t\t\trequest>uri query {\n\t\t\t\t\treplace token REDACTED\n\t\t\t\t\treplace access_token REDACTED\n\t\t\t\t}\n")
+	b.WriteString("\t\t\t\trequest>uri query {\n\t\t\t\t\treplace token REDACTED\n\t\t\t\t\treplace access_token REDACTED\n\t\t\t\t\treplace oauth_signature REDACTED\n\t\t\t\t\treplace oauth_consumer_key REDACTED\n\t\t\t\t}\n")
 	b.WriteString("\t\t\t}\n\t\t}\n\t}\n")
 	b.WriteString("\troute {\n")
 	fmt.Fprintf(b, "\t\tagentgate_site %s\n", s.ID)

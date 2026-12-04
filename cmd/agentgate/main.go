@@ -12,6 +12,7 @@ import (
 	// AgentGate modules and config adapter.
 	_ "github.com/ronskii2/agentgate/internal/adapter"
 	"github.com/ronskii2/agentgate/internal/cli"
+	_ "github.com/ronskii2/agentgate/internal/commerce"
 	_ "github.com/ronskii2/agentgate/internal/gateway"
 	_ "github.com/ronskii2/agentgate/internal/mcpserver"
 	_ "github.com/ronskii2/agentgate/internal/pay402"

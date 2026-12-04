@@ -196,6 +196,11 @@ type Stripe struct {
 	Enabled          bool   `yaml:"enabled" json:"enabled"`
 	RestrictedKeyEnv string `yaml:"restricted_key_env" json:"restricted_key_env"`
 	APIVersionHeader string `yaml:"api_version_header" json:"api_version_header"`
+	// AccountID is the Stripe account (acct_...) advertised as the ACP payment
+	// handler config.merchant_id (acp rfc.payment_handlers.md:402).
+	AccountID string `yaml:"account_id" json:"account_id"`
+	// ManualCapture requests capture_method=manual (two-phase hold).
+	ManualCapture bool `yaml:"manual_capture" json:"manual_capture"`
 	// BaseURL is overridable for tests.
 	BaseURL string `yaml:"base_url" json:"base_url"`
 }

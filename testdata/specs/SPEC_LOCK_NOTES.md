@@ -53,7 +53,7 @@ policy (not protocol) keep the SPEC behavior.
 | ID | SPEC says | Frozen source says | Decision |
 | --- | --- | --- | --- |
 | U1 | ES256 keys at `/.well-known/jwks.json` | Keys belong in the top-level `keys[]` of `/.well-known/ucp`; raw `r‖s` ES256 signatures | Keys published in `keys[]`; `/.well-known/jwks.json` is served as well with the same set (SPEC compatibility). |
-| U2 | Mutating `/ucp/*` need an RFC 9421 signature from a trusted registry | Signing is SHOULD; the key comes from the platform profile named by `UCP-Agent`; `GET /orders/{id}` must be authenticated too | Stricter policy kept: signed requests required for mutating calls **and** order reads. Keys are resolved from allowlisted platform profile URLs (`identity.trusted_key_directories`, fetched through `netguard`) or `commerce.ucp.trusted_platform_keys`. `json_ld` stays exempt (no state). |
+| U2 | Mutating `/ucp/*` need an RFC 9421 signature from a trusted registry | Signing is SHOULD; the key comes from the platform profile named by `UCP-Agent`; `GET /orders/{id}` must be authenticated too | Stricter policy kept: every `/ucp/v1` call of a stateful driver (create, update, complete, cancel, **and** checkout/order reads) needs a valid signature. Keys are resolved from allowlisted platform profile URLs (`identity.trusted_key_directories`, fetched through `netguard`, 5 min cache) or `commerce.ucp.trusted_platform_keys` (identity `key:<kid>`). Verification follows `signatures.md:700-760` in order: signature present → `Content-Digest` (body) → key → coverage → verify. `json_ld` stays exempt (no state). |
 | U3 | `/ucp/*` prefix | Business chooses base endpoints; operation paths are fixed (`/checkout-sessions`, …) | REST base `https://<domain>/ucp/v1`; MCP endpoint is the site's `mcp.path`. |
 | U4 | 3DS2 via `requires_escalation` → `continue_url` | Standard 3DS is the `dev.ucp.common.payment.authentication` extension with action objects; escalation must carry `continue_url` + a buyer-input message | Stripe 3DS returns `requires_escalation` + `continue_url` + `requires_buyer_input` message (allowed by the source). The authentication extension is not advertised (D7). |
 | U5 | Merchant details in checkout responses | `links[]` (`terms_of_service`, `privacy_policy`, `refund_policy`, …) and `policies[]` | Mapped to `links[]`. |
@@ -76,6 +76,23 @@ policy (not protocol) keep the SPEC behavior.
 | S2 | Reconciler queries the PaymentIntent "by `agw_pi_{session.id}`" | A PaymentIntent cannot be fetched by idempotency key; re-POSTing the same key within 24 h replays the original response | The `pi_…` id is persisted as soon as it is known. If the process died before that, the reconciler replays the identical create request with the same key (within 24 h) to learn the id; after 24 h it raises `failed_fulfillments`. |
 | S3 | Find the Woo order by meta `_agentgate_session_id` | REST v3 order listing has no meta filter | Lookup lists recent `pending` orders created after the session start and matches `meta_data` client-side. |
 | S4 | Refund with `api_refund: true` | `api_refund` defaults to true | When AgentGate refunds in Stripe itself it sends `api_refund: false` to avoid a double refund. |
+| S5 | `Idempotency-Key: agw_pi_{session.id}` | Reusing a key replays the first response (a decline stays a decline for 24 h) | The first attempt of a session uses exactly `agw_pi_{session.id}`; a new attempt after a decline (new SPT) uses `agw_pi_{session.id}_{n}` (`commerce.PIKey`). The reconciler never starts a new attempt; it replays the current key. |
+| S6 | 3DS URL in `continue_url` | `next_action` shape not in frozen sources (digest OPEN QUESTION) | `next_action.redirect_to_url.url` is read best-effort; if absent, `continue_url` is the merchant hand-off page. Live-checked only in `conformance-live`. |
+| S7 | `PUT … status: processing, transaction_id` | `set_paid: true` records the paid date and reduces stock (`woocommerce-rest-orders.md:50`) | The paid update sends `status: processing`, `set_paid: true`, `transaction_id: ch_…` and the two `_stripe_*` meta fields, so WooCommerce stock and paid date behave as for its own checkout. |
+| S8 | `expand[]=latest_charge` | `expand` is not in frozen sources; `latest_charge` is returned as the id string | Sent as SPEC says; the client accepts `latest_charge` as a string or an expanded object (`PaymentIntent.ChargeID`). The 24 h replay window of S2 is enforced as 23 h (safety margin). |
+
+## Phase 3 decisions (commerce)
+
+| ID | Topic | Decision |
+| --- | --- | --- |
+| C1 | UCP `not_found` / unknown item | Returned as HTTP 200 `error_response` with an `unrecoverable` message (`checkout.md` error model: business outcomes are not transport errors). Idempotency conflicts and `not_cancelable` are 409. |
+| C2 | UCP `ucp.payment_handlers` on checkout responses | Always present (`ucp.json#/$defs/response_checkout_schema` requires it); empty object for stateless `json_ld` and stores without Stripe. |
+| C3 | ACP MCP binding errors | ACP errors are JSON-RPC errors `-32000` with the ACP `Error` object in `error.data` (`mcp-binding.md:151-180`); the x402 payment-required signal stays a tool result (X6). |
+| C4 | ACP MCP binding identity | An MCP caller has no API key. The actor is the Web Bot Auth identity, else `net:<subnet>`; for sessions created over MCP the unguessable session id is the capability (owner check relaxed only MCP→MCP). Quotas still apply per actor. |
+| C5 | Payment handler config | ACP `dev.acp.tokenized.card` (`card_tokenized`, version `2026-01-22`): `config = {psp: "stripe", merchant_id: stripe.account_id}`; UCP `io.github.ronskii2.agentgate.stripe_spt` (`stripe_spt`): `config = {psp, credential_type: "spt", merchant_id}`. `commerce.stripe.account_id` (`acct_…`) is a new optional config key. |
+| C6 | Webhook receiver URLs | `acp.webhook_url` / `ucp.webhook_url` must be `https`, except `http` to a loopback host (local development and tests). Deliveries go through `netguard` (private ranges refused). |
+| C7 | x402 for orders over MCP | Amount = total in cents × 10^(decimals−2) of the configured token, rule `settle_first`, settled inside saga step 3. Only USD sessions; physical goods only with `allow_x402_for_physical` (D8). The official x402 client caps payments at $1 by default; buyers must raise `MaxAmountPerPayment` for orders. |
+| C8 | Digital order delivery link | The ACP `Order` (webhooks) carries the `delivery_url_template` link; the public order permalink page never shows it. |
 
 ## Storage schema
 
