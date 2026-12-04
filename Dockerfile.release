@@ -1,0 +1,13 @@
+# Release image assembled by GoReleaser (dockers_v2) from the already built static
+# binary: distroless, non-root, no shell (SPEC §8.1).
+FROM gcr.io/distroless/static-debian12:nonroot
+ARG TARGETPLATFORM
+COPY $TARGETPLATFORM/agentgate /usr/bin/agentgate
+COPY --chown=65532:65532 release/empty/ /var/lib/agentgate/
+COPY --chown=65532:65532 release/empty/ /run/agentgate/
+ENV XDG_DATA_HOME=/var/lib/agentgate XDG_CONFIG_HOME=/var/lib/agentgate
+VOLUME ["/var/lib/agentgate"]
+EXPOSE 80 443 443/udp
+USER 65532:65532
+ENTRYPOINT ["/usr/bin/agentgate"]
+CMD ["run", "--config", "/etc/agentgate/agentgate.yaml"]

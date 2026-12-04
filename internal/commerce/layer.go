@@ -14,6 +14,7 @@ import (
 
 	"github.com/ronskii2/agentgate/internal/config"
 	"github.com/ronskii2/agentgate/internal/gateway"
+	"github.com/ronskii2/agentgate/internal/memory"
 )
 
 // Layer is the commerce layer of a site (SPEC §5.5): ACP and UCP REST endpoints,
@@ -165,6 +166,7 @@ func (c *Core) SyncCatalog(ctx context.Context) (int, error) {
 	m, _ := syncMu.LoadOrStore(c.SiteID, &sync.Mutex{})
 	m.(*sync.Mutex).Lock()
 	defer m.(*sync.Mutex).Unlock()
+	defer memory.Release()
 	offers, err := c.Backend.SyncCatalog(ctx)
 	if err != nil {
 		return 0, err

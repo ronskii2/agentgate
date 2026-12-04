@@ -1,0 +1,75 @@
+# Example 01: a JSON API behind AgentGate (front_proxy).
+# - MCP tools are generated from openapi.json; only GET operations are exposed
+#   unless listed in allow_write_ops.
+# - Two endpoints are paid with x402. dry_run: true advertises the price (HTTP 402
+#   with PAYMENT-REQUIRED) but lets requests through without charging. Switch to
+#   dry_run: false only after setting pay_to to your own wallet address.
+global:
+  mode: "front_proxy"
+  data_dir: "./data"
+  admin_socket: "unix//run/agentgate/admin.sock"
+  metrics_listen: "127.0.0.1:9187"
+  trusted_proxies: ["127.0.0.1/32", "::1/128"]
+
+sites:
+  - id: "api"
+    domains: ["api.example.com"]
+    upstream: "http://127.0.0.1:8080"
+
+    identity:
+      verify_web_bot_auth: true
+      verify_search_rdns: true
+      trusted_key_directories: []
+
+    content:
+      enabled: true
+      sitemap_url: "/sitemap.xml"
+      docs_sync_interval: "30m"
+      max_full_bytes: 2097152
+      title: "Weather API"
+      description: "Forecasts and historical observations for any coordinates."
+
+    mcp:
+      enabled: true
+      path: "/mcp"
+      openapi_spec: "./openapi.json"
+      static_auth_header: "Authorization"
+      static_auth_env: "INTERNAL_UPSTREAM_API_KEY"   # e.g. "Bearer <key>" for the origin API
+      allow_write_ops: []
+      allow_destructive_ops: []
+
+    x402:
+      enabled: true
+      dry_run: true
+      preset: "base-sepolia-usdc"
+      pay_to: "YOUR_EVM_WALLET_ADDRESS_REQUIRED"   # validate refuses dry_run: false until replaced
+      max_inflight_per_payer: 1
+      max_buffered_response_bytes: 4194304
+      voucher_ttl_hours: 168
+      facilitator:
+        driver: "x402_testnet"
+        url: "https://x402.org/facilitator"
+      rules:
+        # Read-only data: the response is buffered and only released after /settle.
+        - id: "forecast"
+          match_path: "/v1/forecast"
+          methods: ["GET"]
+          amount_atomic: "1000"          # 0.001 USDC (6 decimals)
+          settlement_mode: "verify_then_settle"
+          description: "7-day forecast for one location"
+          mime_type: "application/json"
+        # The same operation called as an MCP tool (paid tools always settle first).
+        - id: "forecast-mcp"
+          match_mcp_tool: "getForecast"
+          amount_atomic: "1000"
+          settlement_mode: "settle_first"
+        # A request with side effects: settle first, then forward (needs Idempotency-Key).
+        - id: "report"
+          match_path: "/v1/reports"
+          methods: ["POST"]
+          amount_atomic: "50000"         # 0.05 USDC
+          settlement_mode: "settle_first"
+          description: "Generate a climate report"
+
+    telemetry:
+      retention_days: 30

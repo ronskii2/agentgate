@@ -1,0 +1,80 @@
+# Example 02: WooCommerce + Stripe (test mode) behind AgentGate.
+# Secrets come from the environment (.env in docker-compose.yaml).
+global:
+  mode: "front_proxy"
+  data_dir: "/var/lib/agentgate"
+  admin_socket: "unix//run/agentgate/admin.sock"
+  metrics_listen: "127.0.0.1:9187"
+  trusted_proxies: ["127.0.0.1/32", "::1/128"]
+
+sites:
+  - id: "shop"
+    # shop.localhost is what agents use; agentgate.internal receives WooCommerce
+    # webhooks inside the Compose network. Both get certificates from Caddy's
+    # internal CA (no public ACME for these names).
+    domains: ["shop.localhost", "agentgate.internal"]
+    upstream: "http://wordpress:80"
+
+    identity:
+      verify_web_bot_auth: true
+      verify_search_rdns: true
+      ucp_signing_key_file: "/var/lib/agentgate/keys/shop_es256.pem"   # created on first start
+      trusted_key_directories: []
+
+    content:
+      enabled: true
+      sitemap_url: "/wp-sitemap.xml"
+      docs_sync_interval: "30m"
+      max_full_bytes: 2097152
+      exclude_paths: ["/wp-admin/*", "/wp-login.php", "/cart/*", "/checkout/*", "/my-account/*"]
+
+    mcp:
+      enabled: true
+      path: "/mcp"
+      allow_write_ops: []
+      allow_destructive_ops: []
+
+    commerce:
+      enabled: true
+      protocols: ["acp", "ucp", "mcp"]
+      catalog_sync_interval: "5m"
+      pii_retention_hours: 24
+      max_open_sessions_per_actor: 5
+      merchant:
+        legal_name: "AgentGate Test Shop LLC"
+        display_name: "AgentGate Test Shop"
+        support_email: "support@example.com"
+        terms_url: "https://example.com/terms"
+        privacy_url: "https://example.com/privacy"
+        return_policy_url: "https://example.com/returns"
+        return_window_days: 30
+        shipping_countries: ["US"]
+      driver: "woocommerce"
+      woocommerce:
+        base_url: "http://wordpress"     # plain HTTP inside the network: OAuth 1.0a signatures
+        consumer_key_env: "WC_CONSUMER_KEY"
+        consumer_secret_env: "WC_CONSUMER_SECRET"
+        webhook_secret_env: "WC_WEBHOOK_SECRET"
+      acp:
+        allowed_keys_env: "ACP_PLATFORM_BEARER_KEYS"
+        feed_export_path: "/_agentgate/feeds/acp.ndjson.gz"
+        feed_read_token_env: "ACP_FEED_TOKEN"
+      ucp:
+        # Platforms whose request signatures are accepted (JWKS or profile URLs).
+        trusted_platform_keys: []
+      stripe:
+        enabled: true
+        restricted_key_env: "STRIPE_RESTRICTED_KEY"   # rk_test_... only; sk_* is refused
+
+    x402:
+      enabled: false
+      dry_run: true
+      preset: "base-sepolia-usdc"
+      pay_to: "YOUR_EVM_WALLET_ADDRESS_REQUIRED"
+      facilitator:
+        driver: "x402_testnet"
+        url: "https://x402.org/facilitator"
+      rules: []
+
+    telemetry:
+      retention_days: 30

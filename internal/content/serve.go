@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ronskii2/agentgate/internal/memory"
 	"github.com/ronskii2/agentgate/internal/store"
 	"github.com/ronskii2/agentgate/internal/tokenizer"
 )
@@ -240,6 +241,7 @@ func (s *Service) ServeLLMS(w http.ResponseWriter, r *http.Request, baseURL stri
 			return
 		}
 		c = cached{body: body, tokens: tokenizer.Count(string(body)), version: ver}
+		memory.Release() // building a file for thousands of pages churns the heap
 		s.mu.Lock()
 		s.llms[key] = c
 		s.mu.Unlock()

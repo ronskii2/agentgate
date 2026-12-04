@@ -1,0 +1,8 @@
+[
+  {"offer_id": "guide_birds", "title": "Field Guide to Coastal Birds (PDF)", "description": "120 pages, 300 photographs, range maps.",
+   "price_minor": 900, "currency": "USD", "availability": "in_stock", "source_url": "https://guides.example.com/birds"},
+  {"offer_id": "guide_trees", "title": "Field Guide to Urban Trees (PDF)", "description": "Leaf and bark keys for 150 species.",
+   "price_minor": 700, "currency": "USD", "availability": "in_stock", "source_url": "https://guides.example.com/trees"},
+  {"offer_id": "print_signed", "title": "Signed Print Edition Voucher", "description": "Limited run of 25 signed copies.",
+   "price_minor": 4500, "currency": "USD", "availability": "in_stock", "stock_qty": 25, "source_url": "https://guides.example.com/signed"}
+]

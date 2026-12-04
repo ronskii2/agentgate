@@ -15,6 +15,7 @@ import (
 	"github.com/ronskii2/agentgate/internal/botauth"
 	"github.com/ronskii2/agentgate/internal/config"
 	"github.com/ronskii2/agentgate/internal/content"
+	"github.com/ronskii2/agentgate/internal/memory"
 	"github.com/ronskii2/agentgate/internal/store"
 	"github.com/ronskii2/agentgate/internal/telemetry"
 	"github.com/ronskii2/agentgate/internal/upstream"
@@ -159,6 +160,7 @@ func (s *Site) SyncContent(ctx context.Context) (content.SyncResult, error) {
 	defer s.syncMu.Unlock()
 	res, err := s.Syncer.Run(ctx)
 	s.Content.Reload(ctx)
+	memory.Release()
 	return res, err
 }
 

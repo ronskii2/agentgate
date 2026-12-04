@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -529,8 +530,13 @@ func runAudit(args []string, out io.Writer) int {
 	paidPath := fs.String("paid-path", "", "a route that should answer 402 (x402)")
 	asJSON := fs.Bool("json", false, "print JSON")
 	allowPrivate := fs.Bool("allow-private", false, "allow private and loopback addresses (staging sites)")
+	insecure := fs.Bool("insecure", false, "with --allow-private: skip TLS certificate verification (local test beds with an internal CA)")
 	timeout := fs.Duration("timeout", 60*time.Second, "overall timeout")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *insecure && !*allowPrivate {
+		fmt.Fprintln(out, styleErr.Render("error:"), "--insecure is only available together with --allow-private")
 		return 2
 	}
 	if target == "" && fs.NArg() > 0 {
@@ -548,6 +554,11 @@ func runAudit(args []string, out io.Writer) int {
 		target = "https://" + target
 	}
 	client := AuditClient(*allowPrivate)
+	if tr, ok := client.Transport.(*http.Transport); ok && *insecure {
+		tr = tr.Clone()
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // explicit operator opt-in for local test beds
+		client = &http.Client{Timeout: client.Timeout, Transport: tr, CheckRedirect: client.CheckRedirect}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 	r, err := RunAudit(ctx, target, AuditOptions{Profile: *profile, MCPPath: *mcpPath, PaidPath: *paidPath, Client: client})

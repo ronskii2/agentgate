@@ -4,6 +4,7 @@ package main
 import (
 	"os"
 
+	"github.com/caddyserver/caddy/v2"
 	caddycmd "github.com/caddyserver/caddy/v2/cmd"
 
 	// Standard Caddy modules (reverse_proxy, php_fastcgi, TLS, HTTP/3, logging...).
@@ -18,7 +19,11 @@ import (
 	_ "github.com/ronskii2/agentgate/internal/pay402"
 )
 
+// version is set at build time: -ldflags "-X main.version=v1.2.3".
+var version = "dev"
+
 func main() {
+	caddy.CustomVersion = "AgentGate " + version
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "help", "-h", "--help":

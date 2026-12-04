@@ -1,0 +1,35 @@
+{
+  "openapi": "3.0.3",
+  "info": {"title": "Weather API", "version": "1.0.0"},
+  "servers": [{"url": "https://api.example.com"}],
+  "paths": {
+    "/v1/forecast": {
+      "get": {
+        "operationId": "getForecast",
+        "summary": "7-day forecast for one location",
+        "parameters": [
+          {"name": "lat", "in": "query", "required": true, "schema": {"type": "number"}},
+          {"name": "lon", "in": "query", "required": true, "schema": {"type": "number"}}
+        ],
+        "responses": {"200": {"description": "Forecast", "content": {"application/json": {"schema": {"type": "object"}}}}}
+      }
+    },
+    "/v1/stations/{id}": {
+      "get": {
+        "operationId": "getStation",
+        "summary": "Weather station details",
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {"200": {"description": "Station", "content": {"application/json": {"schema": {"type": "object"}}}}}
+      }
+    },
+    "/v1/reports": {
+      "post": {
+        "operationId": "createReport",
+        "summary": "Generate a climate report",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object",
+          "properties": {"lat": {"type": "number"}, "lon": {"type": "number"}, "years": {"type": "integer"}}}}}},
+        "responses": {"201": {"description": "Report", "content": {"application/json": {"schema": {"type": "object"}}}}}
+      }
+    }
+  }
+}

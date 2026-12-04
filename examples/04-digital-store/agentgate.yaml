@@ -1,0 +1,77 @@
+# Example 04: digital goods sold to agents from a local catalog file.
+# - driver "digital": offers come from catalog.json; offers with stock_qty are
+#   reserved per checkout session (stock_reservations) and released on cancel/expiry.
+# - ACP checkout with a Stripe Shared Payment Token, and MCP checkout paid with x402
+#   (the PaymentRequired offer is returned by complete_checkout_session).
+# - After payment the buyer gets the delivery URL built from delivery_url_template.
+global:
+  mode: "front_proxy"
+  data_dir: "./data"
+  admin_socket: "unix//run/agentgate/admin.sock"
+  metrics_listen: "127.0.0.1:9187"
+  trusted_proxies: ["127.0.0.1/32", "::1/128"]
+
+sites:
+  - id: "guides"
+    domains: ["guides.example.com"]
+    upstream: "http://127.0.0.1:8080"
+
+    identity:
+      verify_web_bot_auth: true
+      verify_search_rdns: true
+      trusted_key_directories: []
+
+    content:
+      enabled: true
+      sitemap_url: "/sitemap.xml"
+      docs_sync_interval: "30m"
+      max_full_bytes: 2097152
+
+    mcp:
+      enabled: true
+      path: "/mcp"
+      allow_write_ops: []
+      allow_destructive_ops: []
+
+    commerce:
+      enabled: true
+      protocols: ["acp", "mcp"]
+      catalog_sync_interval: "5m"
+      pii_retention_hours: 24
+      max_open_sessions_per_actor: 5
+      merchant:
+        legal_name: "Example Guides Ltd"
+        display_name: "Example Guides"
+        support_email: "help@guides.example.com"
+        terms_url: "https://guides.example.com/terms"
+        privacy_url: "https://guides.example.com/privacy"
+        return_policy_url: "https://guides.example.com/returns"
+        return_window_days: 14
+        shipping_countries: ["US", "CA", "GB"]
+      driver: "digital"
+      digital:
+        catalog_file: "./catalog.json"
+        # Your download service; AgentGate fills in the ids, it does not host files.
+        delivery_url_template: "https://guides.example.com/download/{order_id}/{offer_id}"
+      acp:
+        allowed_keys_env: "ACP_PLATFORM_BEARER_KEYS"
+        feed_export_path: "/_agentgate/feeds/acp.ndjson.gz"
+        feed_read_token_env: "ACP_FEED_TOKEN"
+      stripe:
+        enabled: true
+        restricted_key_env: "STRIPE_RESTRICTED_KEY"   # rk_live_... or rk_test_...
+
+    # x402 pays MCP checkouts of digital goods. Orders are never paid in dry run:
+    # set pay_to to your wallet and dry_run: false to accept USDC.
+    x402:
+      enabled: true
+      dry_run: true
+      preset: "base-sepolia-usdc"
+      pay_to: "YOUR_EVM_WALLET_ADDRESS_REQUIRED"
+      facilitator:
+        driver: "x402_testnet"
+        url: "https://x402.org/facilitator"
+      rules: []
+
+    telemetry:
+      retention_days: 30

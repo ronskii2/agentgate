@@ -1,0 +1,68 @@
+# GoReleaser pipeline (SPEC §7.3 Phase 4, §8.1): static CGO-free binaries,
+# a distroless multi-arch OCI image and the Homebrew tap
+#   brew install ronskii2/tap/agentgate
+# Release: push a tag vX.Y.Z; the release workflow runs `goreleaser release --clean`
+# with GITHUB_TOKEN and HOMEBREW_TAP_GITHUB_TOKEN.
+version: 2
+project_name: agentgate
+
+before:
+  hooks:
+    - go mod verify
+
+builds:
+  - id: agentgate
+    main: ./cmd/agentgate
+    binary: agentgate
+    env: [CGO_ENABLED=0]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X main.version={{ .Version }}"]
+    goos: [linux, darwin]
+    goarch: [amd64, arm64]
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - id: agentgate
+    ids: [agentgate]
+    formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files: [LICENSE, README.md, docs/*.md, examples/**/*]
+
+checksum:
+  name_template: checksums.txt
+
+dockers_v2:
+  - id: agentgate
+    ids: [agentgate]
+    dockerfile: Dockerfile.release
+    images: ["ghcr.io/ronskii2/agentgate"]
+    tags: ["{{ .Version }}", "{{ if not .Prerelease }}latest{{ end }}"]
+    platforms: [linux/amd64, linux/arm64]
+    extra_files: [release/empty]
+    labels:
+      org.opencontainers.image.source: "https://github.com/ronskii2/agentgate"
+      org.opencontainers.image.version: "{{ .Version }}"
+      org.opencontainers.image.licenses: "Apache-2.0"
+
+homebrew_casks:
+  - name: agentgate
+    ids: [agentgate]
+    repository:
+      owner: ronskii2
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    directory: Casks
+    homepage: "https://github.com/ronskii2/agentgate"
+    description: "Gateway for the agentic web: llms.txt, MCP, x402, ACP and UCP on top of Caddy"
+    license: "Apache-2.0"
+
+changelog:
+  sort: asc
+  filters:
+    exclude: ["^docs:", "^test:"]
+
+release:
+  github:
+    owner: ronskii2
+    name: agentgate
+  draft: true

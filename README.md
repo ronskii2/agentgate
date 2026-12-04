@@ -1,41 +1,134 @@
 # AgentGate
 
-**Status: pre-alpha, under active development. Nothing here is usable yet.**
-
-AgentGate is an open-source gateway for the agentic web. It is a specialized
-[Caddy v2](https://caddyserver.com) build that sits in front of an existing website,
-store or REST API (or next to an existing Nginx, Apache or LiteSpeed in `sidecar`
-mode) and exposes five standard agent-facing interfaces without changes to the origin
-backend:
+AgentGate is an open-source gateway for the agentic web. It is a
+[Caddy v2](https://caddyserver.com) distribution that sits in front of an existing
+website, store or REST API — or next to an existing Nginx, Apache or LiteSpeed in
+`sidecar` mode — and exposes five standard agent-facing interfaces without changes to
+the origin backend:
 
 1. **Content** — `/llms.txt`, `/llms-full.txt`, per-section `/llms-{section}.txt`,
-   `.md` mirrors of indexed pages, safe `Accept: text/markdown`.
-2. **Tools** — an MCP server (Streamable HTTP) with docs/catalog search and tools
-   generated from OpenAPI 3.0/3.1.
-3. **Payments** — a non-custodial x402 (v2, v1-compatible) paywall for EVM networks
-   on HTTP routes and individual MCP tools.
-4. **ACP** — Agentic Commerce Protocol product feed, checkout sessions and order
-   lifecycle.
-5. **UCP** — Universal Commerce Protocol discovery, JWKS and checkout with 3DS2
-   browser escalation.
+   `.md` mirrors of indexed pages and safe `Accept: text/markdown` negotiation, with
+   token estimates.
+2. **Tools** — an MCP server (Streamable HTTP, official Go SDK) with site and catalog
+   search and tools generated from OpenAPI 3.0/3.1.
+3. **Payments** — a non-custodial [x402](https://www.x402.org) paywall (v2, v1
+   compatible) for EVM networks on HTTP routes and individual MCP tools.
+4. **ACP** — Agentic Commerce Protocol: product feed, checkout sessions with Stripe
+   Shared Payment Tokens, order webhooks.
+5. **UCP** — Universal Commerce Protocol: discovery, JWKS, signed checkout with 3DS
+   browser escalation, order webhooks.
 
-See [`docs/SPEC.md`](docs/SPEC.md) for the full specification and
-[`docs/PHASES.md`](docs/PHASES.md) for implementation progress.
+Commerce works with WooCommerce (Store API + REST v3), schema.org JSON-LD stores
+(browser hand-off), digital catalogs and any backend through a
+[signed webhook protocol](docs/drivers/webhook.md). Checkout follows an Order-First
+saga: the order exists in your store before the card is charged, and every step is
+journaled so a crash never loses money or orders.
+
+## Install
+
+```sh
+brew install ronskii2/tap/agentgate
+# or
+docker pull ghcr.io/ronskii2/agentgate:latest
+# or, from source (Go 1.26.10+):
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o agentgate ./cmd/agentgate
+```
+
+## Quick start
+
+```sh
+agentgate init --domain shop.example.com --profile wordpress   # writes agentgate.yaml
+$EDITOR agentgate.yaml                                          # merchant profile, pay_to
+agentgate validate --config agentgate.yaml
+agentgate run --config agentgate.yaml                           # binds :80/:443, gets certificates
+agentgate audit https://shop.example.com
+```
+
+Operator guides: [`front_proxy` mode](docs/operator-front-proxy.md) (AgentGate is the
+web server) and [`sidecar` mode](docs/operator-sidecar.md) (behind an existing
+Nginx, Apache or LiteSpeed). Ready-made test beds live in [`examples/`](examples/).
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `agentgate init` | Generate `agentgate.yaml` and web-server snippets for a profile (`api`, `store`, `docs`, `wordpress`) and mode |
+| `agentgate validate [--online]` | Check the configuration; refuse placeholder wallets, non-restricted Stripe keys, missing merchant data; `--online` verifies the token contract over RPC |
+| `agentgate run` / `reload` / `stop` | Run the server (Caddy commands, with the AgentGate config adapter) |
+| `agentgate audit URL` | Score what agents see on a site, per profile, without manipulative penalties |
+| `agentgate sync` | Re-index content, reload the catalog, push the ACP product feed |
+| `agentgate refunds` | List x402 payments that need a manual refund; record the refund transaction |
+| `agentgate top` | Live terminal dashboard of agent traffic, payments and orders |
+
+## Principles
+
+- **Caddy does the HTTP.** TLS, HTTP/3, reverse proxying and FastCGI are Caddy's; there
+  is no hand-written server.
+- **No LLM calls.** The gateway is deterministic.
+- **Non-custodial.** AgentGate never holds wallet keys or raw card data: x402 payments
+  go straight to your `pay_to` address through a facilitator; cards are charged with
+  Stripe Shared Payment Tokens using a restricted key.
+- **Static and offline.** One CGO-free binary; no network access at startup;
+  reference data (USDC token registry, tokenizer vocabulary) is embedded.
+- **Privacy.** Every SQLite connection uses `PRAGMA secure_delete = ON`; buyer
+  personal data is scrubbed after at most 24 hours and never reaches the logs.
 
 ## Token estimates
 
-Markdown responses carry `X-Estimated-Tokens: <n>; tokenizer="o200k_base"`. The count
-uses the OpenAI `o200k_base` vocabulary embedded in the binary (no network access).
-For models outside the OpenAI family it is an approximation.
+Markdown responses and `llms*.txt` carry
+`X-Estimated-Tokens: <n>; tokenizer="o200k_base"`. The count uses the OpenAI
+`o200k_base` BPE vocabulary embedded in the binary (no network access) and equals
+tiktoken's count for that encoding. **For models outside the OpenAI `o200k_base`
+family it is an approximation**: other tokenizers split text differently, most of all
+in non-English scripts and in code.
 
 ## Honest boundaries
 
-- Implementing ACP/UCP covers the technical protocol requirements. A native buy button
-  inside closed storefronts (ChatGPT, Google) additionally requires merchant
-  registration with those platforms.
-- x402 protects configured APIs, MCP tools and exports for every client. Public HTML
-  pages that stay open to humans cannot be protected with `402` against a scraper that
-  perfectly imitates a browser.
+The first two limits are part of the product definition (SPEC §1.2) and are printed
+by every `agentgate audit`:
+
+- **Protocol readiness is not platform listing.** Deploying `/.well-known/ucp`,
+  `/acp/*` and the product feed covers the technical requirements of ACP and UCP. A
+  native buy button inside the closed storefronts of ChatGPT and Google additionally
+  requires merchant registration with those platforms (a partner application and feed
+  submission to OpenAI/Stripe for ACP; linking Google Merchant Center for UCP).
+- **x402 cannot paywall open HTML.** x402 enforces payment on every configured API
+  endpoint, MCP tool, data export and paid resource, regardless of `User-Agent`. Public
+  HTML pages that stay open to humans without authorization cannot be protected with
+  `402` from a scraper that perfectly imitates a browser, without also showing a
+  paywall to real visitors.
+- **Token counts are estimates** outside the `o200k_base` family (see above).
+- **Bot identity is only as strong as its proof.** Web Bot Auth signatures and
+  reverse-DNS checks of search crawlers are verified; a `User-Agent` alone is never
+  trusted for anything but analytics.
+
+## Performance
+
+Measured with `make bench` (SPEC §8.1: vegeta, 1000 RPS, 100 connections, 60 s,
+local mock upstream). Latest run ([`bench/results/`](bench/results/)):
+
+| Measure | SPEC budget | Measured |
+| --- | --- | --- |
+| HTML proxying overhead, p99 vs stock Caddy | ≤ 1.5 ms | below noise (2.67 ms vs 3.22 ms) |
+| Cached Markdown, p99 | ≤ 3.0 ms | 1.64 ms |
+| Idle memory, 1 site (10k pages, 50k offers) | ≤ 120 MiB | 90 MiB |
+| Each additional active site | ≤ +15 MiB | +4 MiB |
+| Static binary (linux/amd64) | ≤ 95 MiB | 74 MiB |
+| OCI image, compressed / uncompressed | ≤ 40 / 100 MiB | 28 / 81 MiB |
+
+## Development
+
+```sh
+make build                 # bin/agentgate
+make test                  # unit + end-to-end tests, no network
+make conformance-offline   # protocol conformance against the frozen specs, network disabled
+make conformance-live      # release gate: real Base Sepolia x402 payment, WooCommerce + Stripe test mode
+make bench                 # SPEC §8.1 measurements
+```
+
+`docs/SPEC.md` is the specification and `docs/PHASES.md` maps every requirement to its
+implementation and test. Protocol details come only from the frozen upstream sources
+in `testdata/specs/upstream/`.
 
 ## License
 

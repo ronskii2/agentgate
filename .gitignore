@@ -17,3 +17,4 @@
 .vscode/
 *.swp
 coverage.out
+conformance-live.log

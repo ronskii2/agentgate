@@ -24,13 +24,13 @@ Legend: `[ ]` not started · `[~]` in progress · `[x]` done with evidence · `[
 
 | ID | Requirement | Evidence |
 | --- | --- | --- |
-| [ ] A1 | No hand-written HTTP/TLS server, reverse proxy or FastCGI; everything goes through Caddy v2 (`caddycmd`) | |
-| [ ] A2 | Zero LLM calls anywhere in the gateway; all processing deterministic | |
-| [ ] A3 | Non-custodial: no merchant private keys, no raw card data stored anywhere | |
-| [ ] A4 | `CGO_ENABLED=0`; no network access at startup; all reference data via `go:embed` | |
-| [ ] A5 | `PRAGMA secure_delete = ON` on every SQLite connection; PII never logged | |
-| [ ] A6 | All code, comments, docs and commit messages in English | |
-| [ ] A7 | Protocol field names / schemas / error codes taken only from `testdata/specs/upstream/` (never from memory) | |
+| [x] A1 | No hand-written HTTP/TLS server, reverse proxy or FastCGI; everything goes through Caddy v2 (`caddycmd`) | `cmd/agentgate` is `caddycmd.Main`; serving, TLS, `reverse_proxy` and `php_fastcgi` come from the Caddyfile built by `internal/adapter` · `axioms/axioms_test.go` TestA1NoHandWrittenServers (no `ListenAndServe`/`net.Listen`/`httputil`/`fcgi` in shipped code) |
+| [x] A2 | Zero LLM calls anywhere in the gateway; all processing deterministic | No LLM SDKs or API hosts · `axioms/axioms_test.go` TestA2NoLLMClients |
+| [x] A3 | Non-custodial: no merchant private keys, no raw card data stored anywhere | Config has no key/card fields; payments via facilitator (`pay_to` only) and Stripe SPT with `rk_*` keys · `axioms/axioms_test.go` TestA3NonCustodialConfig; `config/config_test.go` TestStripeSecretKeyRefused |
+| [x] A4 | `CGO_ENABLED=0`; no network access at startup; all reference data via `go:embed` | `Makefile` `CGO_ENABLED := 0`; vocabulary and token registry embedded (`tokenizer`, `evm`); tests run in a network namespace without network (`scripts/offline.sh`) · `axioms/axioms_test.go` TestA4NoCgoAndEmbeddedData; `make test` / `make conformance-offline` offline |
+| [x] A5 | `PRAGMA secure_delete = ON` on every SQLite connection; PII never logged | `store.Open` is the only SQLite opener and sets `secure_delete` per connection; log filters and PII scrubber · `store/store_test.go`; `axioms/axioms_test.go` TestA5SingleSQLiteOpener; `e2e/logmask_test.go` TestAccessLogMasksSecretsAndBuyerData; `e2e/commerce_test.go` TestPIIScrubRemovesAddressBytes |
+| [x] A6 | All code, comments, docs and commit messages in English | `axioms/axioms_test.go` TestA6English (no non-Latin text outside test corpora and frozen upstream sources) |
+| [x] A7 | Protocol field names / schemas / error codes taken only from `testdata/specs/upstream/` (never from memory) | `testdata/specs/MANIFEST.lock.json`, `SPEC_LOCK_NOTES.md`; responses validated against the frozen JSON Schemas in e2e (`validateProto`, `validate`) · `axioms/axioms_test.go` TestA7FrozenSourcesPinned; `make specs-verify` |
 
 ## Phase 0 — Frozen primary sources (SPEC §7.2)
 
@@ -156,21 +156,21 @@ Legend: `[ ]` not started · `[~]` in progress · `[x]` done with evidence · `[
 
 | ID | Requirement | SPEC | Evidence |
 | --- | --- | --- | --- |
-| [ ] P4.1 | `agentgate audit` with 4 site profiles, no manipulative penalties; prints the honest boundaries of §1.2 | §1.2, §7.3 | |
-| [ ] P4.2 | `agentgate init` (incl. `--mode sidecar --server nginx|apache|litespeed`) | §3.2, §7.3 | |
-| [ ] P4.3 | `agentgate validate`: rejects placeholder `pay_to`/known example addresses when `dry_run:false`; merchant profile; `rk_*` key shape; `--online` checks `name()/version()/decimals()` over RPC | §5.3, §5.5, §6 | |
-| [ ] P4.4 | `agentgate sync` | §7.3 | |
-| [ ] P4.5 | `agentgate refunds` (`list`, mark `refunded_manually` with `refund_tx`) | §5.3, §7.3 | |
-| [ ] P4.6 | `agentgate top` (bubbletea TUI over `agent_events`) | §7.1, §7.3 | |
-| [ ] P4.7 | `examples/` test beds, including `examples/02-woocommerce-full` | §7.3, §8.2 | |
-| [ ] P4.8 | `.goreleaser.yaml` + own Homebrew tap (`brew install ronskii2/tap/agentgate`); distroless OCI image | §7.3, §8.1 | |
-| [ ] P4.9 | `make bench` (vegeta 1000 RPS / 100 conns / 60 s): HTML overhead p99 ≤ 1.5 ms vs stock Caddy; `*.md` p99 ≤ 3.0 ms | §8.1 | |
-| [ ] P4.10 | Memory: ≤ 120 MiB idle (1 site, 10k pages, 50k offers), ≤ +15 MiB per extra site | §8.1 | |
-| [ ] P4.11 | Sizes: binary ≤ 95 MiB; image layer ≤ 40 MiB compressed, ≤ 100 MiB uncompressed | §8.1 | |
-| [ ] P4.12 | `make conformance-live`: exits 2 without `STRIPE_RESTRICTED_TEST_KEY`, `BASE_SEPOLIA_RPC_URL`, `X402_TEST_BUYER_KEY`; `go test` skips | §8.2.2 | |
-| [ ] P4.13 | Live: real x402 payment on Base Sepolia (`"USDC"` domain) | §8.2.2 | live |
-| [ ] P4.14 | Live: Woo + Stripe test order, totals match, `ch_…` in `transaction_id`, real refund with `api_refund:true`, no `Transaction ID is missing` | §8.2.2 | live |
-| [ ] P4.15 | Docs: honest boundaries (§1.2), tokenizer approximation note, operator guides for both modes | §1.2, §5.2 | doc |
+| [x] P4.1 | `agentgate audit` with 4 site profiles, no manipulative penalties; prints the honest boundaries of §1.2 | §1.2, §7.3 | `cli/audit.go` (profiles api/store/docs/wordpress, scores only applicable checks, `robots_ai` info-only, `HonestBoundaries` printed) · `cli/cli_test.go` TestAuditBareDocsSite, TestRobotsBlocked; `e2e/cli_test.go` TestCLIAuditAgainstGateway |
+| [x] P4.2 | `agentgate init` (incl. `--mode sidecar --server nginx|apache|litespeed`) | §3.2, §7.3 | `cli/init.go`, `sidecar/sidecar.go` · `cli/cli_test.go` TestInitVariantsValidate (front_proxy docs/api/wordpress+fastcgi, sidecar nginx/apache/litespeed); `sidecar/sidecar_test.go`; `examples/03-docs-sidecar-nginx` generated by `init` |
+| [x] P4.3 | `agentgate validate`: rejects placeholder `pay_to`/known example addresses when `dry_run:false`; merchant profile; `rk_*` key shape; `--online` checks `name()/version()/decimals()` over RPC | §5.3, §5.5, §6 | `cli/validate.go`, `config/validate.go`, `evm/` · `config/config_test.go` TestPayToChecks, TestReferenceConfigRejectsPlaceholderPayTo, TestMerchantProfileRequired, TestStripeSecretKeyRefused; `cli/cli_test.go` TestValidateOnline (fake RPC), TestInitVariantsValidate (placeholder `pay_to` with `dry_run:false` refused) |
+| [x] P4.4 | `agentgate sync` | §7.3 | `cli/sync.go`, `gateway/admin.go` (`POST /agentgate/sync` on the admin API), `commerce/feedpush.go` · `e2e/cli_test.go` TestCLISyncAndFeedPush; `commerce/feedpush_test.go` |
+| [x] P4.5 | `agentgate refunds` (`list`, mark `refunded_manually` with `refund_tx`) | §5.3, §7.3 | `cli/refunds.go` (`list`, `mark ID --tx`) · `e2e/cli_test.go` TestCLIRefundsAndTop; `cli/cli_test.go` TestFormatAtomic |
+| [x] P4.6 | `agentgate top` (bubbletea TUI over `agent_events`) | §7.1, §7.3 | `cli/top.go` (bubbletea; `--once` snapshot) · `e2e/cli_test.go` TestCLIRefundsAndTop |
+| [x] P4.7 | `examples/` test beds, including `examples/02-woocommerce-full` | §7.3, §8.2 | `examples/01-api-x402`, `02-woocommerce-full` (Compose test bed: WordPress + WooCommerce + Stripe gateway + AgentGate, setup script, webhooks), `03-docs-sidecar-nginx`, `04-digital-store` · `cli/examples_test.go` TestExamplesValidate (every example passes `validate`) |
+| [x] P4.8 | `.goreleaser.yaml` + own Homebrew tap (`brew install ronskii2/tap/agentgate`); distroless OCI image | §7.3, §8.1 | `.goreleaser.yaml` (linux/darwin × amd64/arm64, `dockers_v2` multi-arch `ghcr.io/ronskii2/agentgate`, `homebrew_casks` → `ronskii2/homebrew-tap`), `Dockerfile.release` (distroless static, nonroot), `Dockerfile` (source build) · `goreleaser check` valid; `goreleaser build --snapshot --single-target` OK; image built and run (`agentgate version`) |
+| [x] P4.9 | `make bench` (vegeta 1000 RPS / 100 conns / 60 s): HTML overhead p99 ≤ 1.5 ms vs stock Caddy; `*.md` p99 ≤ 3.0 ms | §8.1 | `scripts/bench/main.go` (`make bench`: stock Caddy v2.11.9 built from the same module vs AgentGate on one mock upstream, vegeta 1000 RPS / 100 conns / 60 s, Markdown report) · `bench/results/2026-12-04-0349.md`: AgentGate HTML p99 2.665 ms vs stock 3.221 ms (overhead below noise, ≤ 1.5 ms), `*.md` p99 1.635 ms (≤ 3.0 ms), 100 % success |
+| [x] P4.10 | Memory: ≤ 120 MiB idle (1 site, 10k pages, 50k offers), ≤ +15 MiB per extra site | §8.1 | Same run: idle RSS 90.0 MiB with 10,000 indexed pages, 50,000 offers and the o200k vocabulary loaded (≤ 120); second active site +4.0 MiB (≤ 15). Fixes: compact BPE counter (`tokenizer`, ~5 MiB instead of ~40 MiB; counts equal to the reference encoder, `tokenizer_test.go` TestCountMatchesReferenceEncoder, TestVocabularyIsCompact), `llms*.txt` built without loading every body (`content/llms.go`), memory returned after bulk syncs (`internal/memory`) |
+| [x] P4.11 | Sizes: binary ≤ 95 MiB; image layer ≤ 40 MiB compressed, ≤ 100 MiB uncompressed | §8.1 | Binary 74.0 MiB (`make build`, ≤ 95); distroless image from `Dockerfile.release`: 81.0 MiB uncompressed (≤ 100), 27.9 MiB gzip (≤ 40), measured with `docker image inspect` / `docker save | gzip -9` (built from the pre-tokenizer binary of 79 MiB; the current one is smaller) |
+| [x] P4.12 | `make conformance-live`: exits 2 without `STRIPE_RESTRICTED_TEST_KEY`, `BASE_SEPOLIA_RPC_URL`, `X402_TEST_BUYER_KEY`; `go test` skips | §8.2.2 | `Makefile` `conformance-live` (exits 2 when any variable is missing, and when any live test is skipped; D11), `e2e/live_test.go` (`//go:build conformance_live`, `t.Skip` without env) · verified: `make conformance-live` without variables → exit 2; `go vet -tags conformance_live` clean |
+| [-] P4.13 | Live: real x402 payment on Base Sepolia (`"USDC"` domain) | §8.2.2 | `e2e/live_test.go` TestLiveX402BaseSepolia: `evm.CheckToken` on the USDC contract, official x402 client pays through the `x402_testnet` facilitator, receipt `status 0x1` on chain, `payment_receipts.state = settled` — **not executed yet** (D12) |
+| [-] P4.14 | Live: Woo + Stripe test order, totals match, `ch_…` in `transaction_id`, real refund with `api_refund:true`, no `Transaction ID is missing` | §8.2.2 | `e2e/live_test.go` TestLiveWooCommerceStripe: catalog sync from the test store, ACP checkout, SPT from Stripe's test helper, Woo order `processing` with `ch_…` `transaction_id` and equal total, refund via Woo REST `api_refund:true` without `Transaction ID is missing`, refund `succeeded`/`pending` for the full amount in Stripe (`GET /v1/refunds?charge=`); test bed `examples/02-woocommerce-full` — **not executed yet** (D12) |
+| [x] P4.15 | Docs: honest boundaries (§1.2), tokenizer approximation note, operator guides for both modes | §1.2, §5.2 | `README.md` (honest boundaries §1.2, token-estimate note, principles, commands), `docs/operator-front-proxy.md`, `docs/operator-sidecar.md`, `docs/drivers/webhook.md`, `examples/*/README.md`; boundaries also printed by `audit` |
 
 ## Deviations
 
@@ -187,6 +187,8 @@ Legend: `[ ]` not started · `[~]` in progress · `[x]` done with evidence · `[
 
 | D9 | `acp.webhook_url` / `ucp.webhook_url` may be `http://` on a loopback host; configured receivers bypass `netguard`, platform-supplied ones do not | Local receivers and tests; the operator chose the URL (SPEC_LOCK_NOTES C6) | Phase 3 (done) |
 | D10 | UCP checkout/order reads also require signatures; UCP `not_found` is a 200 `error_response` | Stricter than the UCP SHOULD; error model of the frozen source (SPEC_LOCK_NOTES U2, C1) | Phase 3 (done) |
+| D11 | `make conformance-live` also requires `WOO_TEST_BASE_URL`, `WOO_TEST_CONSUMER_KEY`, `WOO_TEST_CONSUMER_SECRET`; a skipped live test fails the gate (exit 2) | SPEC §8.2.2 needs a WooCommerce test store for the Woo+Stripe check; the three listed vars cannot reach one | Phase 4 |
+| D12 | P4.13 and P4.14 are implemented (`e2e/live_test.go`, test bed `examples/02-woocommerce-full`) but have not been executed: the build environment has no Stripe test key, WooCommerce test store or funded Base Sepolia wallet, and secrets are never requested in plain text | `make conformance-live` must be run by the operator before tagging v1.0; it refuses to pass without the credentials | Release |
 
 ## Phase log
 
@@ -196,3 +198,4 @@ Legend: `[ ]` not started · `[~]` in progress · `[x]` done with evidence · `[
 | 1 | 2026-12-04 | see git log ("Close Phase 1") | All P1 items done; `make conformance-offline` green |
 | 2 | 2026-12-04 | see git log ("Close Phase 2") | All P2 items done except P2.22 (D8); `make conformance-offline` green; stripped binary 78 MB |
 | 3 | 2026-12-04 | see git log ("Close Phase 3") | All P3 items done; P2.22 closed (D8); `make test` and `make conformance-offline` green |
+| 4 | 2026-12-04 | see git log ("Close Phase 4") | All P4 items done except P4.13/P4.14, implemented but not executed (D12: no live credentials); axioms A1–A7 checked by `internal/axioms`; `make test`, `make conformance-offline`, `make specs-verify` green; `make bench` within every §8.1 budget |

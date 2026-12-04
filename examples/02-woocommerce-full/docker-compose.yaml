@@ -1,0 +1,84 @@
+# Local WooCommerce + Stripe test bed for AgentGate (SPEC §8.2.2). Not a production
+# deployment: WordPress runs over plain HTTP inside the Compose network and AgentGate
+# terminates TLS with Caddy's internal CA for *.localhost / *.internal names.
+#
+#   cp .env.example .env    # fill in Stripe TEST keys and random secrets
+#   docker compose up -d db wordpress
+#   docker compose run --rm setup
+#   docker compose up -d agentgate
+#
+# Agents reach the shop at https://shop.localhost:8443 (ACP, UCP, MCP, llms.txt).
+name: agentgate-woo
+
+services:
+  db:
+    image: mariadb:11
+    environment:
+      MARIADB_DATABASE: wordpress
+      MARIADB_USER: wordpress
+      MARIADB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      MARIADB_RANDOM_ROOT_PASSWORD: "1"
+    volumes: [db:/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      retries: 30
+
+  wordpress:
+    image: wordpress:6-php8.3-apache
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      WORDPRESS_DB_HOST: db
+      WORDPRESS_DB_NAME: wordpress
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: ${DB_PASSWORD}
+      PUBLIC_URL: ${PUBLIC_URL:-https://shop.localhost:8443}
+      INTERNAL_HOSTS: "wordpress,localhost:8081,127.0.0.1:8081"
+      WORDPRESS_CONFIG_EXTRA: |
+        require_once '/var/www/agentgate-testbed-config.php';
+    ports:
+      # Direct (non-AgentGate) access for `make conformance-live` from the host only.
+      - "127.0.0.1:8081:80"
+    volumes:
+      - wp:/var/www/html
+      - ./wp/agentgate-testbed-config.php:/var/www/agentgate-testbed-config.php:ro
+      - ./wp/agentgate-testbed.php:/var/www/html/wp-content/mu-plugins/agentgate-testbed.php:ro
+
+  setup:
+    image: wordpress:cli-php8.3
+    profiles: ["setup"]
+    user: "33:33"
+    depends_on: [wordpress]
+    env_file: .env
+    environment:
+      WORDPRESS_DB_HOST: db
+      WORDPRESS_DB_NAME: wordpress
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - wp:/var/www/html
+      - ./wp:/testbed:ro
+    entrypoint: ["sh", "/testbed/setup-store.sh"]
+
+  agentgate:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    depends_on: [wordpress]
+    env_file: .env
+    ports:
+      - "8443:443"
+      - "8443:443/udp"
+    volumes:
+      - ./agentgate.yaml:/etc/agentgate/agentgate.yaml:ro
+      - agentgate:/var/lib/agentgate
+    networks:
+      default:
+        # WooCommerce webhooks are delivered to this name (see wp/agentgate-testbed.php).
+        aliases: ["agentgate.internal"]
+
+volumes:
+  db: {}
+  wp: {}
+  agentgate: {}

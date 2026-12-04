@@ -11,12 +11,15 @@ import (
 var errNoSection = errors.New("no such section")
 
 type entry struct {
-	path, title, summary, section, markdown, canonical, policy string
-	priority                                                   int
+	path, title, summary, section, canonical, policy string
+	priority                                         int
 }
 
+// entries lists the indexed pages without their Markdown bodies: a site with
+// 10,000 pages would otherwise load every document to render a link list
+// (SPEC §8.1 memory budget). Bodies are read one at a time by body().
 func (s *Service) entries(ctx context.Context) ([]entry, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT path, title, summary, section, markdown_body, canonical_url, access_policy, priority
+	rows, err := s.DB.QueryContext(ctx, `SELECT path, title, summary, section, canonical_url, access_policy, priority
 		FROM resources WHERE render_status = 'ok' AND access_policy != 'excluded'
 		ORDER BY section, priority DESC, path`)
 	if err != nil {
@@ -26,12 +29,26 @@ func (s *Service) entries(ctx context.Context) ([]entry, error) {
 	var out []entry
 	for rows.Next() {
 		var e entry
-		if err := rows.Scan(&e.path, &e.title, &e.summary, &e.section, &e.markdown, &e.canonical, &e.policy, &e.priority); err != nil {
+		if err := rows.Scan(&e.path, &e.title, &e.summary, &e.section, &e.canonical, &e.policy, &e.priority); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// body returns the Markdown body of an indexed page.
+func (s *Service) body(ctx context.Context, path string) (string, error) {
+	var md string
+	err := s.DB.QueryRowContext(ctx, `SELECT markdown_body FROM resources WHERE path = ?`, path).Scan(&md)
+	return md, err
+}
+
+// bodySize returns the length of a page's Markdown body without reading it.
+func (s *Service) bodySize(ctx context.Context, path string) (int, error) {
+	var n int
+	err := s.DB.QueryRowContext(ctx, `SELECT length(CAST(markdown_body AS BLOB)) FROM resources WHERE path = ?`, path).Scan(&n)
+	return n, err
 }
 
 func (s *Service) header(ctx context.Context, b *bytes.Buffer) {
@@ -104,9 +121,23 @@ func (s *Service) buildFull(ctx context.Context, baseURL, section string) ([]byt
 			skipped = append(skipped, e)
 			continue
 		}
-		doc := fmt.Sprintf("\n---\n\nSource: %s\n\n%s\n", e.canonical, strings.TrimSpace(e.markdown))
-		// Reserve room for the footer that lists omitted documents.
-		if b.Len()+len(doc) > s.MaxFullBytes-4096 {
+		// Reserve room for the footer that lists omitted documents. The size check
+		// comes first so that bodies that cannot fit are never loaded.
+		limit := s.MaxFullBytes - 4096
+		n, err := s.bodySize(ctx, e.path)
+		if err != nil {
+			return nil, err
+		}
+		if b.Len()+n+len(e.canonical)+20 > limit {
+			skipped = append(skipped, e)
+			continue
+		}
+		md, err := s.body(ctx, e.path)
+		if err != nil {
+			return nil, err
+		}
+		doc := fmt.Sprintf("\n---\n\nSource: %s\n\n%s\n", e.canonical, strings.TrimSpace(md))
+		if b.Len()+len(doc) > limit {
 			skipped = append(skipped, e)
 			continue
 		}
