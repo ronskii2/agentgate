@@ -157,9 +157,9 @@ type WooCommerce struct {
 // WebhookDrv is the generic "webhook" commerce driver: the merchant backend receives
 // signed order requests and pushes status updates back.
 type WebhookDrv struct {
-	OrderURL  string `yaml:"order_url" json:"order_url"`
+	OrderURL   string `yaml:"order_url" json:"order_url"`
 	CatalogURL string `yaml:"catalog_url" json:"catalog_url"`
-	SecretEnv string `yaml:"secret_env" json:"secret_env"`
+	SecretEnv  string `yaml:"secret_env" json:"secret_env"`
 }
 
 // DigitalDrv sells digital goods from a local catalog file with local stock

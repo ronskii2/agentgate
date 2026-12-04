@@ -21,6 +21,7 @@ import (
 	"github.com/ronskii2/agentgate/internal/adapter"
 	"github.com/ronskii2/agentgate/internal/config"
 	"github.com/ronskii2/agentgate/internal/gateway"
+	_ "github.com/ronskii2/agentgate/internal/mcpserver"
 )
 
 // Gateway is a running AgentGate instance.
@@ -54,6 +55,12 @@ func Start(t *testing.T, upstreamURL, siteYAML string) *Gateway {
 // StartWith is Start with a hook that runs on the data directory before startup.
 func StartWith(t *testing.T, upstreamURL, siteYAML string, prepare func(dataDir string)) *Gateway {
 	t.Helper()
+	return StartFull(t, upstreamURL, "", siteYAML, prepare)
+}
+
+// StartFull is StartWith with extra global YAML lines (e.g. "metrics_listen: ...").
+func StartFull(t *testing.T, upstreamURL, globalExtra, siteYAML string, prepare func(dataDir string)) *Gateway {
+	t.Helper()
 	dir := t.TempDir()
 	if prepare != nil {
 		prepare(dir)
@@ -67,11 +74,11 @@ func StartWith(t *testing.T, upstreamURL, siteYAML string, prepare func(dataDir 
   sidecar_listen: %q
   data_dir: %q
   admin_socket: "unix/%s"
-sites:
+%ssites:
   - id: test_site
     domains: [%q]
     upstream: %q
-`, addr, dir, sock, host, upstreamURL)
+`, addr, dir, sock, indent(globalExtra, "  "), host, upstreamURL)
 	for _, line := range strings.Split(strings.ReplaceAll(siteYAML, "{{DATA}}", dir), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
@@ -111,6 +118,16 @@ sites:
 		time.Sleep(20 * time.Millisecond)
 	}
 	return g
+}
+
+func indent(s, prefix string) string {
+	var b strings.Builder
+	for _, l := range strings.Split(s, "\n") {
+		if strings.TrimSpace(l) != "" {
+			b.WriteString(prefix + l + "\n")
+		}
+	}
+	return b.String()
 }
 
 // Site returns the runtime of the test site.

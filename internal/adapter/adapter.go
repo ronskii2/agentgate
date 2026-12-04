@@ -137,7 +137,9 @@ func Caddyfile(cfg *config.Config) string {
 		if host != "" {
 			fmt.Fprintf(&b, "\tbind %s\n", host)
 		}
-		b.WriteString("\tmetrics /metrics\n\trespond 404\n}\n")
+		// route keeps the written order; Caddy's default directive order would run
+		// respond before metrics and answer 404 for /metrics too.
+		b.WriteString("\troute {\n\t\tmetrics /metrics\n\t\trespond 404\n\t}\n}\n")
 	}
 	return b.String()
 }
@@ -210,4 +212,3 @@ func SortedDomains(cfg *config.Config) []string {
 	sort.Strings(out)
 	return out
 }
-

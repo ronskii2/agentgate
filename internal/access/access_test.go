@@ -54,7 +54,7 @@ func TestClassify(t *testing.T) {
 	for ua, want := range map[string]Class{
 		"TelegramBot (like TwitterBot)": ClassPreview,
 		"Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; ClaudeBot/1.0; +claudebot@anthropic.com)": ClassAI,
-		"curl/8.5.0": ClassTool,
+		"curl/8.5.0":                           ClassTool,
 		"Mozilla/5.0 (Macintosh) Chrome/150.0": ClassHuman,
 	} {
 		if got := id.Identify(context.Background(), ua, netip.MustParseAddr("1.2.3.4")).Class; got != want {

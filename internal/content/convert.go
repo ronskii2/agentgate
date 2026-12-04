@@ -35,7 +35,7 @@ type Page struct {
 }
 
 var (
-	spaRootRe = regexp.MustCompile(`(?i)<div[^>]+id=["'](root|app|__next|__nuxt|svelte|q-app|ember-application)["'][^>]*>\s*</div>`)
+	spaRootRe  = regexp.MustCompile(`(?i)<div[^>]+id=["'](root|app|__next|__nuxt|svelte|q-app|ember-application)["'][^>]*>\s*</div>`)
 	noscriptRe = regexp.MustCompile(`(?is)<noscript[^>]*>.*?(enable|requires?)\s+javascript.*?</noscript>`)
 	multiNL    = regexp.MustCompile(`\n{3,}`)
 )

@@ -41,6 +41,15 @@ type Handler struct {
 	log    *zap.Logger
 }
 
+// Pipeline priorities of the access matrix (SPEC §5.1). Step 1 (header scrubbing)
+// and identification run before any layer; the public-web allowlist (step 4) and
+// the content layer run after all layers.
+const (
+	PriorityX402     = 10 // step 2: explicit x402 rules apply to every client
+	PriorityCommerce = 20 // step 3: ACP/UCP platform authentication and quotas
+	PriorityMCP      = 30 // MCP endpoint (paid tools are checked inside the tool call)
+)
+
 // HTTPLayer is a Layer that serves part of the request space. Layers are tried in
 // Priority order; rest continues the AgentGate pipeline (remaining layers, the
 // content layer, then the origin).

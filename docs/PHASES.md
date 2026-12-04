@@ -89,35 +89,35 @@ Legend: `[ ]` not started · `[~]` in progress · `[x]` done with evidence · `[
 
 | ID | Requirement | SPEC | Evidence |
 | --- | --- | --- | --- |
-| [ ] P2.1 | Step 1: strip all incoming `X-AgentGate-*` headers | §5.1.1 | |
-| [ ] P2.2 | Step 2: explicit `x402.rules` apply to every client; no allowlist bypass (test: `curl -A TelegramBot` and verified search bot get `402`) | §5.1.2, §8.2 | |
-| [ ] P2.3 | Step 3: commerce auth hook point (`/acp/*`, mutating `/ucp/*`) | §5.1.3 | |
-| [ ] P2.4 | Step 4: search-bot allowlist via FCrDNS with real client IP, only `GET`/`HEAD` of free HTML, robots, sitemaps, favicon, RSS | §5.1.4 | |
-| [ ] P2.5 | Link-preview bot allowlist with per-subnet token bucket | §5.1.4 | |
-| [ ] P2.6 | Web Bot Auth (`draft-meunier-*` + RFC 9421), `Signature-Agent` only from `trusted_key_directories` / built-in keys; RFC 9421 test vectors pass | §5.1.5 | |
-| [ ] P2.7 | Embedded token registry: `base-mainnet-usdc`, `base-sepolia-usdc`, `custom` | §5.3 | |
-| [ ] P2.8 | x402 v2 + v1 compatibility on HTTP routes (`match_path`, `methods`) and MCP tools (`match_mcp_tool`) | §1, §5.3 | |
-| [ ] P2.9 | Facilitator drivers via official `coinbase/x402/go`: `x402_testnet` (testnets only), `cdp`, `http_facilitator`; no own relayer | §5.3 | |
-| [ ] P2.10 | `verify_then_settle` only for idempotent bufferable `GET`/`HEAD` (config validation) | §5.3 | |
-| [ ] P2.11 | Per-payer semaphore `(network, asset, payer)`, `max_inflight_per_payer: 1`, 10 s wait queue | §5.3.1 | |
-| [ ] P2.12 | `validBefore` window check (`upstream_timeout + 30s + 5s`) → `402` | §5.3.2 | |
-| [ ] P2.13 | Free-`aborted` limit: 10 upstream 4xx/5xx per 5 min per payer or IP subnet → `429` | §5.3.3 | |
-| [ ] P2.14 | Buffer `2xx` up to `max_buffered_response_bytes` (4 MiB); release only after successful `/settle`; on failure → `failed_settle` + `402` | §5.3.4 | |
-| [ ] P2.15 | Oversized / `text/event-stream` responses require `settle_first` | §5.3.4 | |
-| [ ] P2.16 | Test: 20 concurrent requests, balance for 1 → exactly 1 served; failed `/settle` never leaks buffered `200` | §8.2 | |
-| [ ] P2.17 | `settle_first`: verify+settle first; upstream gets `Idempotency-Key: agw_rcpt_{receipt_id}`, `X-AgentGate-Paid`, `X-AgentGate-Payer` | §5.3 | |
-| [ ] P2.18 | Upstream 5xx/timeout → `retry_vouchers` (TTL `voucher_ttl_hours`, 168h), signed `AgentGate-Retry-Voucher` header / `result._meta["x402/retry-voucher"]`; redemption reuses the same `Idempotency-Key` | §5.3 | |
-| [ ] P2.19 | `POST /_agentgate/x402/request-refund` → `refund_ledger` (`client_requested_refund`) | §5.3 | |
-| [ ] P2.20 | `payment_receipts` state machine incl. unique `(network, asset, payer, nonce)` replay protection | §4.8 | |
-| [ ] P2.21 | Metric `agentgate_x402_refunds_due_total` on `metrics_listen` | §5.3, §6 | |
-| [ ] P2.22 | `x402` for physical goods disabled by default | §2.3 | |
-| [ ] P2.23 | MCP server on official Go SDK, Streamable HTTP at `mcp.path` | §5.4 | |
-| [ ] P2.24 | MCP search tools over docs (`resources_fts`) and catalog (`offers_fts`) | §1 | |
-| [ ] P2.25 | OpenAPI 3.0/3.1 import (libopenapi) into `operations`; only `GET` by default; `allow_write_ops` / `allow_destructive_ops` allowlists | §5.4 | |
-| [ ] P2.26 | `auth_mode`: x402 → `static_key` (`static_auth_header`/`static_auth_env`, `X-AgentGate-Payer`); free + `security` → `passthrough_bearer`; else `none` | §5.4 | |
-| [ ] P2.27 | Validator warning for `static_key` on `/me`, `/user`, `/account`-like paths | §5.4 | |
-| [ ] P2.28 | x402 inside MCP per `transports-v2/mcp.md` (`params._meta["x402/payment"]`, `result._meta["x402/payment-response"]`), passes native-client check | §5.4 | |
-| [ ] P2.29 | All x402 responses validated against frozen schemas in `conformance-offline` | §8.2 | |
+| [x] P2.1 | Step 1: strip all incoming `X-AgentGate-*` headers | §5.1.1 | `gateway/handler.go` (step 1 loop before identification) · `e2e/content_test.go` TestContentLayer (forged `X-AgentGate-Paid/Payer` never reach origin) |
+| [x] P2.2 | Step 2: explicit `x402.rules` apply to every client; no allowlist bypass (test: `curl -A TelegramBot` and verified search bot get `402`) | §5.1.2, §8.2 | `pay402/layer.go` runs at `gateway.PriorityX402` before allowlists · `e2e/x402_test.go` TestX402PaymentRequiredForEveryClient (browser, TelegramBot, FCrDNS-verified Googlebot, curl → 402) |
+| [x] P2.3 | Step 3: commerce auth hook point (`/acp/*`, mutating `/ucp/*`) | §5.1.3 | `gateway.PriorityCommerce` slot between x402 and MCP in the layer pipeline (`handler.go`, layers sorted by priority); the commerce layer itself is Phase 3 · `e2e/mcp_test.go` TestX402RuleRunsBeforeMCPLayer (ordering) |
+| [x] P2.4 | Step 4: search-bot allowlist via FCrDNS with real client IP, only `GET`/`HEAD` of free HTML, robots, sitemaps, favicon, RSS | §5.1.4 | `access/identify.go` (FCrDNS, real IP via `trusted_proxies`), `access.IsPublicWebResource` · `access/access_test.go` TestFCrDNS, TestClassify, TestPublicWebResource |
+| [x] P2.5 | Link-preview bot allowlist with per-subnet token bucket | §5.1.4 | `access/limiter.go` SubnetLimiter (/24, /48) used in `handler.go` serveContent · TestSubnetLimiter, `e2e/access_test.go` TestPreviewBotSubnetBucket |
+| [x] P2.6 | Web Bot Auth (`draft-meunier-*` + RFC 9421), `Signature-Agent` only from `trusted_key_directories` / built-in keys; RFC 9421 test vectors pass | §5.1.5 | `httpsig/` (RFC 9421 + RFC 8941 + JWK thumbprints), `botauth/` (directories only from `trusted_key_directories`, netguard, built-in keys, test keys rejected) · TestRFC9421Vectors, TestWebBotAuthVectors, `botauth_test.go` (TestUntrustedDirectoryIsNeverFetched, TestDirectoryMediaTypeAndSSRF, TestBuiltinKeyAndP02Vector) |
+| [x] P2.7 | Embedded token registry: `base-mainnet-usdc`, `base-sepolia-usdc`, `custom` | §5.3 | `evm/registry.go` (embedded presets, CAIP-2 + v1 names) · `evm/evm_test.go` |
+| [x] P2.8 | x402 v2 + v1 compatibility on HTTP routes (`match_path`, `methods`) and MCP tools (`match_mcp_tool`) | §1, §5.3 | `pay402/wire.go` (v2 headers, v1 body + `X-PAYMENT`), `Engine.MatchHTTP/MatchTool` · TestX402NativeClientV2AndV1 (official client, both versions), `e2e/mcp_test.go` TestMCPPaidToolNativeClient |
+| [x] P2.9 | Facilitator drivers via official `coinbase/x402/go`: `x402_testnet` (testnets only), `cdp`, `http_facilitator`; no own relayer | §5.3 | `pay402/engine.go` NewFacilitator (official `x402-foundation/x402/go/v2` HTTP facilitator client, SPEC_LOCK_NOTES X1/X10), `config/validate.go` drivers · TestTestnetFacilitatorOnMainnet |
+| [x] P2.10 | `verify_then_settle` only for idempotent bufferable `GET`/`HEAD` (config validation) | §5.3 | `config/validate.go` · TestVerifyThenSettleOnlyForGET |
+| [x] P2.11 | Per-payer semaphore `(network, asset, payer)`, `max_inflight_per_payer: 1`, 10 s wait queue | §5.3.1 | `pay402/engine.go` payerLocks (key network/asset/payer, `QueueWait` 10s) · TestPayerLocksSerializeAndTimeout, TestX402ConcurrentDrainExactlyOneServed |
+| [x] P2.12 | `validBefore` window check (`upstream_timeout + 30s + 5s`) → `402` | §5.3.2 | `Engine.Begin` window check (`ClockSkew`, `SettleGrace`) · TestX402ReplayAndLifetimeAndMalformed |
+| [x] P2.13 | Free-`aborted` limit: 10 upstream 4xx/5xx per 5 min per payer or IP subnet → `429` | §5.3.3 | `Engine.Begin` abort limit per payer and per subnet (`AbortLimit`, `AbortWindow`) · TestX402AbortLimit |
+| [x] P2.14 | Buffer `2xx` up to `max_buffered_response_bytes` (4 MiB); release only after successful `/settle`; on failure → `failed_settle` + `402` | §5.3.4 | `pay402/layer.go` verifyThenSettle + bufferWriter · TestX402FailedSettleNeverLeaks, TestX402SettlementPendingThenReconciled |
+| [x] P2.15 | Oversized / `text/event-stream` responses require `settle_first` | §5.3.4 | `verifyThenSettle` → 502 `response_not_bufferable` without settling; config validation for SSE routes · TestX402NotBufferableIsNeverSettled |
+| [x] P2.16 | Test: 20 concurrent requests, balance for 1 → exactly 1 served; failed `/settle` never leaks buffered `200` | §8.2 | TestX402ConcurrentDrainExactlyOneServed (20 concurrent, balance for 1), TestX402FailedSettleNeverLeaks |
+| [x] P2.17 | `settle_first`: verify+settle first; upstream gets `Idempotency-Key: agw_rcpt_{receipt_id}`, `X-AgentGate-Paid`, `X-AgentGate-Payer` | §5.3 | `pay402/layer.go` forwardPaid, `mcpserver/server.go` paid() · TestX402SettleFirstVoucherAndRefund, TestMCPPaidToolNativeClient |
+| [x] P2.18 | Upstream 5xx/timeout → `retry_vouchers` (TTL `voucher_ttl_hours`, 168h), signed `AgentGate-Retry-Voucher` header / `result._meta["x402/retry-voucher"]`; redemption reuses the same `Idempotency-Key` | §5.3 | `Engine.IssueVoucher/LookupVoucher/MarkRedeemed` (HMAC `agv1.*`, route + body binding), MCP `_meta["x402/retry-voucher"]`, `collectors.go` ExpireVouchers · TestX402SettleFirstVoucherAndRefund, TestX402VoucherExpiryMovesToRefundLedger, TestMCPPaidToolNativeClient/upstream_failure |
+| [x] P2.19 | `POST /_agentgate/x402/request-refund` → `refund_ledger` (`client_requested_refund`) | §5.3 | `pay402.RefundPath` serveRefund · TestX402SettleFirstVoucherAndRefund (ledger row `client_requested_refund`, no double refund) |
+| [x] P2.20 | `payment_receipts` state machine incl. unique `(network, asset, payer, nonce)` replay protection | §4.8 | `store/schema_v1.sql` UNIQUE(network, asset, payer, nonce), `Engine.insertReceipt` state machine (+ D4) · TestX402ReplayAndLifetimeAndMalformed, TestMCPPaidToolNativeClient/replayed_payment |
+| [x] P2.21 | Metric `agentgate_x402_refunds_due_total` on `metrics_listen` | §5.3, §6 | `gateway/metrics.go` on Caddy registry, `adapter.go` metrics server (route order fixed) · TestX402SettleFirstVoucherAndRefund scrapes `metrics_listen` |
+| [-] P2.22 | `x402` for physical goods disabled by default | §2.3 | `config.Commerce.AllowX402ForPhysical` defaults to false; enforcement lives in commerce checkout → D8 |
+| [x] P2.23 | MCP server on official Go SDK, Streamable HTTP at `mcp.path` | §5.4 | `mcpserver/server.go` (`modelcontextprotocol/go-sdk` v1.9.0, StreamableHTTPHandler, stateless JSON) · `e2e/mcp_test.go` (official SDK client) |
+| [x] P2.24 | MCP search tools over docs (`resources_fts`) and catalog (`offers_fts`) | §1 | `search_docs`/`get_doc` over `resources_fts`, `search_catalog` over `offers_fts` (registered when commerce is enabled) · TestMCPToolsAndPolicy/search_docs_and_get_doc, TestFTSQueryIsSafe; catalog search e2e with real offers in Phase 3 |
+| [x] P2.25 | OpenAPI 3.0/3.1 import (libopenapi) into `operations`; only `GET` by default; `allow_write_ops` / `allow_destructive_ops` allowlists | §5.4 | `mcpserver/openapi.go` ParseOpenAPI + Policy + Save · TestParseOpenAPI30, TestMCPToolsAndPolicy (3.1 fixture, `operations` table, allowlist) |
+| [x] P2.26 | `auth_mode`: x402 → `static_key` (`static_auth_header`/`static_auth_env`, `X-AgentGate-Payer`); free + `security` → `passthrough_bearer`; else `none` | §5.4 | `Policy.Apply`, `prepareOperation` header injection · TestMCPToolsAndPolicy (none / passthrough_bearer), TestMCPPaidToolNativeClient (static_key + `X-AgentGate-Payer`) |
+| [x] P2.27 | Validator warning for `static_key` on `/me`, `/user`, `/account`-like paths | §5.4 | `mcpserver.validateOpenAPI` registered in `config.Validators` · TestStaticKeySensitivePathWarning |
+| [x] P2.28 | x402 inside MCP per `transports-v2/mcp.md` (`params._meta["x402/payment"]`, `result._meta["x402/payment-response"]`), passes native-client check | §5.4 | `mcpserver/server.go` paid() (payment-required tool result, `_meta` keys) · TestMCPPaidToolNativeClient with the official `x402/go/v2/mcp` client |
+| [x] P2.29 | All x402 responses validated against frozen schemas in `conformance-offline` | §8.2 | `testdata/specs/schemas/x402.schema.json` (derived from frozen sources) · `validate()` in e2e: PaymentRequiredV2, PaymentRequirementsResponseV1, SettleResponseV2, SettlementResponseV1, MCPPaymentRequiredResult |
 
 ## Phase 3 — Commerce core, saga, workers (SPEC §7.3)
 
@@ -183,6 +183,7 @@ Legend: `[ ]` not started · `[~]` in progress · `[x]` done with evidence · `[
 | D5 | ACP feed export is unsigned JSON Lines (gz) + optional push | ACP has no feed signing (A1) | Phase 3 |
 | D6 | `selected_fulfillment_id` stores a JSON array | ACP uses `selected_fulfillment_options[]` (A6) | Phase 3 |
 | D7 | No agent-side 3DS (`authentication_metadata` / UCP authentication extension); Stripe 3DS via `requires_escalation` + `continue_url` | Stripe SPT performs 3DS through a redirect (A8, U4) | Phase 3 |
+| D8 | P2.22 evidence (x402 refused for physical goods unless `commerce.allow_x402_for_physical`) is a Phase 3 commerce test | Physical goods are sold only through the commerce layer | Phase 3 |
 
 ## Phase log
 
@@ -190,3 +191,4 @@ Legend: `[ ]` not started · `[~]` in progress · `[x]` done with evidence · `[
 | --- | --- | --- | --- |
 | 0 | 2026-12-04 | 7d1ec3d | All P0 items done; differences recorded in `SPEC_LOCK_NOTES.md` |
 | 1 | 2026-12-04 | see git log ("Close Phase 1") | All P1 items done; `make conformance-offline` green |
+| 2 | 2026-12-04 | see git log ("Close Phase 2") | All P2 items done except P2.22 (D8); `make conformance-offline` green; stripped binary 78 MB |

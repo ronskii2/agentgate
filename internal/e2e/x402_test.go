@@ -75,10 +75,15 @@ type x402Env struct {
 
 func startX402(t *testing.T) *x402Env {
 	t.Helper()
+	return startX402With(t, "")
+}
+
+func startX402With(t *testing.T, globalExtra string) *x402Env {
+	t.Helper()
 	o := NewOrigin(t)
 	f := NewMockFacilitator(t)
 	m := NewWallet(t)
-	g := Start(t, o.URL, fmt.Sprintf(x402SiteYAML, m.Address, f.URL))
+	g := StartFull(t, o.URL, globalExtra, fmt.Sprintf(x402SiteYAML, m.Address, f.URL), nil)
 	_, port, _ := net.SplitHostPort(g.Addr)
 	e := pay402.EngineFor(g.Site())
 	if e == nil {
@@ -406,7 +411,8 @@ func TestX402SettlementPendingThenReconciled(t *testing.T) {
 }
 
 func TestX402SettleFirstVoucherAndRefund(t *testing.T) {
-	x := startX402(t)
+	metricsAddr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	x := startX402With(t, "metrics_listen: \""+metricsAddr+"\"")
 	buyer := NewWallet(t)
 	x.f.Fund(buyer.Address, 1_000_000)
 	var calls atomic.Int64
@@ -494,6 +500,25 @@ func TestX402SettleFirstVoucherAndRefund(t *testing.T) {
 	if r, _ := x.g.Do("POST", "/api/v1/jobs", map[string]string{pay402.HeaderRetryVoucher: v2}, strings.NewReader(`{"q":3}`)); r.StatusCode != http.StatusGone {
 		t.Fatalf("redeem after refund: %d", r.StatusCode)
 	}
+	// SPEC §5.3/§6: the refund shows up on metrics_listen.
+	mr, err := http.Get("http://" + metricsAddr + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mb := readAll(t, mr)
+	if !strings.Contains(mb, `agentgate_x402_refunds_due_total{site="test_site"} 1`) {
+		t.Fatalf("metrics_listen does not expose the refund (%d):\n%s\n%.500s", mr.StatusCode, grepLines(mb, "agentgate_"), mb)
+	}
+}
+
+func grepLines(s, sub string) string {
+	var out []string
+	for _, l := range strings.Split(s, "\n") {
+		if strings.Contains(l, sub) {
+			out = append(out, l)
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 func TestX402VoucherExpiryMovesToRefundLedger(t *testing.T) {

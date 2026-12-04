@@ -12,7 +12,7 @@ var errNoSection = errors.New("no such section")
 
 type entry struct {
 	path, title, summary, section, markdown, canonical, policy string
-	priority                                                    int
+	priority                                                   int
 }
 
 func (s *Service) entries(ctx context.Context) ([]entry, error) {

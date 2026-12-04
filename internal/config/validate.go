@@ -14,14 +14,22 @@ import (
 	"github.com/ronskii2/agentgate/internal/httpsig"
 )
 
+// Validators are extra checks registered by protocol packages (for example the
+// OpenAPI auth_mode checks of the MCP module). They run at the end of Validate.
+var Validators []func(c *Config, is *Issues)
+
 // Issues collects validation results. Errors block startup; warnings are printed.
 type Issues struct {
 	Errors   []string
 	Warnings []string
 }
 
-func (is *Issues) errf(format string, a ...any)  { is.Errors = append(is.Errors, fmt.Sprintf(format, a...)) }
-func (is *Issues) warnf(format string, a ...any) { is.Warnings = append(is.Warnings, fmt.Sprintf(format, a...)) }
+func (is *Issues) errf(format string, a ...any) {
+	is.Errors = append(is.Errors, fmt.Sprintf(format, a...))
+}
+func (is *Issues) warnf(format string, a ...any) {
+	is.Warnings = append(is.Warnings, fmt.Sprintf(format, a...))
+}
 
 // OK reports whether there are no errors.
 func (is *Issues) OK() bool { return len(is.Errors) == 0 }
@@ -106,6 +114,9 @@ func (c *Config) Validate() *Issues {
 		validateCommerce(is, p, s)
 		validateIdentity(is, p, s)
 		validateX402(is, p, s)
+	}
+	for _, v := range Validators {
+		v(c, is)
 	}
 	return is
 }

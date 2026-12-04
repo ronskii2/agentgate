@@ -44,13 +44,13 @@ func TestCSRShellDetection(t *testing.T) {
 
 func TestPrefersMarkdown(t *testing.T) {
 	for accept, want := range map[string]bool{
-		"text/markdown":                               true,
-		"text/markdown, text/html;q=0.9":              true,
-		"text/html, text/markdown;q=0.5":              false,
-		"text/html,application/xhtml+xml,*/*;q=0.8":   false,
-		"*/*":                                         false,
-		"text/markdown;q=0":                           false,
-		"text/plain, text/markdown;q=0.9, */*;q=0.1":  true,
+		"text/markdown":                             true,
+		"text/markdown, text/html;q=0.9":            true,
+		"text/html, text/markdown;q=0.5":            false,
+		"text/html,application/xhtml+xml,*/*;q=0.8": false,
+		"*/*":               false,
+		"text/markdown;q=0": false,
+		"text/plain, text/markdown;q=0.9, */*;q=0.1": true,
 	} {
 		if got := PrefersMarkdown(accept); got != want {
 			t.Errorf("%q: %v want %v", accept, got, want)

@@ -17,6 +17,7 @@ import (
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"go.uber.org/zap"
 
+	"github.com/ronskii2/agentgate/internal/access"
 	"github.com/ronskii2/agentgate/internal/gateway"
 )
 
@@ -25,7 +26,7 @@ const RefundPath = "/_agentgate/x402/request-refund"
 
 // Priority of the x402 layer: explicit x402 rules are step 2 of the access matrix
 // (SPEC §5.1) and run before every other layer and allowlist.
-const Priority = 10
+const Priority = gateway.PriorityX402
 
 // maxRequestBody bounds request bodies buffered for voucher binding.
 const maxRequestBody = 8 << 20
@@ -160,6 +161,7 @@ func (l *Layer) Handle(w http.ResponseWriter, r *http.Request, rest caddyhttp.Ha
 			return true, nil
 		}
 		rc.RevenueUSDMicros = e.USDMicros(rule.AmountAtomic)
+		rc.Identity.Tier = access.TierX402
 		enc, _ := EncodeHeader(sr)
 		return true, l.forwardPaid(w, r, rest, c.ReceiptID, p.Payer(), p.SettlementHeader(), enc, route, bodyHash, "")
 	}
@@ -214,6 +216,7 @@ func (l *Layer) verifyThenSettle(w http.ResponseWriter, r *http.Request, rest ca
 		return nil
 	}
 	rc.RevenueUSDMicros = e.USDMicros(c.Rule.AmountAtomic)
+	rc.Identity.Tier = access.TierX402
 	enc, _ := EncodeHeader(sr)
 	bw.flushTo(w, map[string]string{p.SettlementHeader(): enc})
 	return nil
