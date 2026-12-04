@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -35,10 +36,16 @@ func init() {
 type Adapter struct{}
 
 // Adapt converts agentgate.yaml bytes into Caddy JSON.
-func (Adapter) Adapt(body []byte, _ map[string]any) ([]byte, []caddyconfig.Warning, error) {
+func (Adapter) Adapt(body []byte, options map[string]any) ([]byte, []caddyconfig.Warning, error) {
 	cfg, err := config.Parse(body)
 	if err != nil {
 		return nil, nil, err
+	}
+	// Caddy passes the config file name; relative paths are resolved against it.
+	if fn, ok := options["filename"].(string); ok && fn != "" {
+		if abs, err := filepath.Abs(fn); err == nil {
+			cfg.ResolvePaths(filepath.Dir(abs))
+		}
 	}
 	issues := cfg.Validate()
 	var warns []caddyconfig.Warning

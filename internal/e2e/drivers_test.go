@@ -15,14 +15,15 @@ import (
 	"github.com/ronskii2/agentgate/internal/store"
 )
 
-// The json_ld driver is stateless (SPEC §5.5): offers come from schema.org markup
-// on public pages, checkout ends with a hand-off to the product page, and UCP
-// calls need no signature.
-func TestJSONLDDriverHandoff(t *testing.T) {
+// startJSONLDShop runs a stateless json_ld store: an origin with a sitemap and a
+// product page with schema.org markup, content layer, ACP + UCP and extra site YAML.
+func startJSONLDShop(t *testing.T, extra string) *Gateway {
+	t.Helper()
 	o := NewOrigin(t)
 	o.Handlers["/sitemap.xml"] = func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/xml")
 		fmt.Fprint(w, `<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+<url><loc>https://shop.example.test/</loc></url>
 <url><loc>https://shop.example.test/products/lamp</loc></url></urlset>`)
 	}
 	o.Handlers["/products/lamp"] = func(w http.ResponseWriter, r *http.Request) {
@@ -52,8 +53,17 @@ commerce:
     shipping_countries: ["US"]
   driver: "json_ld"
   acp:
-    allowed_keys_env: "ACP_KEYS"`)
+    allowed_keys_env: "ACP_KEYS"
+`+extra)
 	g.Sync()
+	return g
+}
+
+// The json_ld driver is stateless (SPEC §5.5): offers come from schema.org markup
+// on public pages, checkout ends with a hand-off to the product page, and UCP
+// calls need no signature.
+func TestJSONLDDriverHandoff(t *testing.T) {
+	g := startJSONLDShop(t, "")
 	s := &shop{t: t, g: g}
 	if n, err := s.core().SyncCatalog(context.Background()); err != nil || n != 1 {
 		t.Fatalf("catalog from JSON-LD: %d %v", n, err)

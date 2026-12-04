@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -316,13 +317,42 @@ func Parse(b []byte) (*Config, error) {
 	return &c, nil
 }
 
-// Load reads and parses a config file.
+// Load reads and parses a config file. Relative file paths in it are resolved
+// against the directory of the file.
 func Load(path string) (*Config, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	return Parse(b)
+	c, err := Parse(b)
+	if err != nil {
+		return nil, err
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		c.ResolvePaths(filepath.Dir(abs))
+	}
+	return c, nil
+}
+
+// ResolvePaths makes relative file paths absolute against dir (the directory of
+// the config file), so that a service started from / reads the same files as
+// `agentgate validate` run next to the config.
+func (c *Config) ResolvePaths(dir string) {
+	abs := func(p *string) {
+		if *p == "" || filepath.IsAbs(*p) || strings.Contains(*p, "://") {
+			return
+		}
+		*p = filepath.Join(dir, *p)
+	}
+	abs(&c.Global.DataDir)
+	abs(&c.Global.InternalBypassTokenFile)
+	for i := range c.Sites {
+		s := &c.Sites[i]
+		abs(&s.Identity.UCPSigningKeyFile)
+		abs(&s.MCP.OpenAPISpec)
+		abs(&s.Commerce.Digital.CatalogFile)
+		abs(&s.X402.VoucherSecretFile)
+	}
 }
 
 // ApplyDefaults fills unset fields with the SPEC defaults.

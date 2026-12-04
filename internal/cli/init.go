@@ -224,6 +224,9 @@ sites:
         return_window_days: 30
         shipping_countries: []  # required, ISO 3166-1 alpha-2
       driver: "{{if eq .Profile "wordpress"}}woocommerce{{else}}json_ld{{end}}"
+{{- if eq .Profile "store"}}
+      currency: "USD"   # for schema.org offers without priceCurrency
+{{- end}}
       woocommerce:
         base_url: "{{if .FastCGI}}http://127.0.0.1:8788{{else}}{{.Upstream}}{{end}}"
         consumer_key_env: "WC_CONSUMER_KEY"

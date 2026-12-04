@@ -37,6 +37,14 @@ func For(s *gateway.Site) *Core {
 
 func init() {
 	gateway.RegisterLayer(newLayer)
+	gateway.RegisterCatalogSync(func(ctx context.Context, s *gateway.Site) (int, bool, error) {
+		c := For(s)
+		if c == nil {
+			return 0, false, nil
+		}
+		n, err := c.SyncCatalog(ctx)
+		return n, true, err
+	})
 }
 
 func newLayer(_ caddy.Context, s *gateway.Site) (gateway.Layer, error) {

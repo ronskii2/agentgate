@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -135,5 +136,38 @@ func TestFastCGIOnlyInFrontProxy(t *testing.T) {
 	is := c.Validate()
 	if !hasIssue(is.Errors, "only supported in front_proxy") {
 		t.Fatalf("fastcgi in sidecar must fail: %v", is.Errors)
+	}
+}
+
+func TestLoadResolvesRelativePaths(t *testing.T) {
+	dir := t.TempDir()
+	y := `global:
+  data_dir: "./data"
+sites:
+  - id: s1
+    domains: ["a.example.com"]
+    upstream: "http://127.0.0.1:8080"
+    identity:
+      ucp_signing_key_file: "keys/ucp.pem"
+    mcp:
+      enabled: true
+      openapi_spec: "https://api.example.com/openapi.json"
+`
+	p := filepath.Join(dir, "agentgate.yaml")
+	if err := os.WriteFile(p, []byte(y), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Global.DataDir != filepath.Join(dir, "data") || c.Sites[0].Identity.UCPSigningKeyFile != filepath.Join(dir, "keys/ucp.pem") {
+		t.Fatalf("paths: %q %q", c.Global.DataDir, c.Sites[0].Identity.UCPSigningKeyFile)
+	}
+	if c.Global.InternalBypassTokenFile != filepath.Join(dir, "data", "internal-bypass.token") {
+		t.Fatalf("defaulted path: %q", c.Global.InternalBypassTokenFile)
+	}
+	if c.Sites[0].MCP.OpenAPISpec != "https://api.example.com/openapi.json" {
+		t.Fatal("URLs must stay untouched")
 	}
 }
