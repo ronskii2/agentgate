@@ -12,6 +12,7 @@ import (
 
 	"github.com/ronskii2/agentgate/internal/access"
 	"github.com/ronskii2/agentgate/internal/adapter"
+	"github.com/ronskii2/agentgate/internal/botauth"
 	"github.com/ronskii2/agentgate/internal/config"
 	"github.com/ronskii2/agentgate/internal/content"
 	"github.com/ronskii2/agentgate/internal/store"
@@ -32,6 +33,7 @@ type Site struct {
 	Content     *content.Service
 	Syncer      *content.Syncer
 	Ident       *access.Identifier
+	BotAuth     *botauth.Verifier // nil unless identity.verify_web_bot_auth
 	Telemetry   *telemetry.Recorder
 	Layers      []Layer
 
@@ -87,6 +89,12 @@ func newSite(ctx caddy.Context, log *zap.Logger, g *config.Global, sc *config.Si
 		VerifySearchRDNS: sc.Identity.VerifySearchRDNS,
 		PreviewPerMinute: sc.Identity.PreviewBotRate,
 	})
+	if sc.Identity.VerifyWebBotAuth {
+		s.BotAuth, err = botauth.New(sc.Identity.TrustedKeyDirectories, sc.Identity.TrustedKeys)
+		if err != nil {
+			return nil, err
+		}
+	}
 	s.Telemetry = telemetry.NewRecorder(db, log)
 	for _, f := range layerFactories {
 		l, err := f(ctx, s)

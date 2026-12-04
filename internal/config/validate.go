@@ -9,7 +9,9 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/ronskii2/agentgate/internal/botauth"
 	"github.com/ronskii2/agentgate/internal/evm"
+	"github.com/ronskii2/agentgate/internal/httpsig"
 )
 
 // Issues collects validation results. Errors block startup; warnings are printed.
@@ -102,6 +104,7 @@ func (c *Config) Validate() *Issues {
 		validateContent(is, p, s)
 		validateMCP(is, p, s)
 		validateCommerce(is, p, s)
+		validateIdentity(is, p, s)
 		validateX402(is, p, s)
 	}
 	return is
@@ -396,5 +399,27 @@ func validateX402(is *Issues, p string, s *Site) {
 		default:
 			is.errf("%s: settlement_mode must be verify_then_settle or settle_first", rp)
 		}
+	}
+}
+
+func validateIdentity(is *Issues, p string, s *Site) {
+	id := s.Identity
+	for _, d := range id.TrustedKeyDirectories {
+		if _, err := botauth.NormalizeOrigin(d); err != nil {
+			is.errf("%s: identity.trusted_key_directories %q: %v", p, d, err)
+		}
+	}
+	for i, k := range id.TrustedKeys {
+		key, err := httpsig.ParseJWK([]byte(k))
+		if err != nil {
+			is.errf("%s: identity.trusted_keys[%d] is not a public JWK: %v", p, i, err)
+			continue
+		}
+		if botauth.IsTestKey(key.Thumbprint) {
+			is.errf("%s: identity.trusted_keys[%d] is a published RFC 9421 test key", p, i)
+		}
+	}
+	if !id.VerifyWebBotAuth && (len(id.TrustedKeyDirectories) > 0 || len(id.TrustedKeys) > 0) {
+		is.warnf("%s: trusted Web Bot Auth keys are configured but identity.verify_web_bot_auth is false", p)
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/ronskii2/agentgate/internal/access"
+	"github.com/ronskii2/agentgate/internal/botauth"
 	"github.com/ronskii2/agentgate/internal/config"
 	"github.com/ronskii2/agentgate/internal/content"
 	"github.com/ronskii2/agentgate/internal/telemetry"
@@ -66,6 +67,8 @@ type ReqCtx struct {
 	ShadowUSDMicros  int64
 	ErrorCode        string
 	Payer            string
+	// BotAuth is the Web Bot Auth verification result (Outcome "none" when unsigned).
+	BotAuth botauth.Result
 }
 
 // CaddyModule returns module information.
@@ -122,6 +125,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 
 	rc := &ReqCtx{Site: s, Start: time.Now(), Hop: hop, BaseURL: baseURL(r)}
 	rc.Identity = s.Ident.Identify(r.Context(), r.UserAgent(), clientIP(r))
+	// Step 5 of the access matrix: Web Bot Auth (identity only; it never bypasses
+	// an x402 rule).
+	if s.BotAuth != nil {
+		scheme := "http"
+		if strings.HasPrefix(rc.BaseURL, "https://") {
+			scheme = "https"
+		}
+		res := s.BotAuth.Verify(r.Context(), r, scheme)
+		rc.BotAuth = res
+		if res.Outcome == botauth.Verified {
+			rc.Identity.Class = access.ClassAI
+			rc.Identity.Tier = access.TierWebBotAuth
+			rc.Identity.AgentID = res.Identity
+		}
+	}
 
 	rec := &statusRecorder{ResponseWriter: w, status: 0}
 	err := h.pipeline(0)(rec, r, next, rc)
