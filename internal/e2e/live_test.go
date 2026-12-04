@@ -66,8 +66,10 @@ func TestLiveX402BaseSepolia(t *testing.T) {
 	buyer := walletFromHex(t, env["X402_TEST_BUYER_KEY"])
 	payTo := os.Getenv("X402_TEST_PAY_TO")
 	if payTo == "" {
-		payTo = "0x000000000000000000000000000000000000dEaD"
+		payTo = buyer.Address // pay to self: the test wallet keeps its USDC
 	}
+	// Any public facilitator that supports x402 v2 "exact" on eip155:84532 works;
+	// the default is the reference one (it needs Base Sepolia ETH for gas).
 	facilitator := os.Getenv("X402_TEST_FACILITATOR_URL")
 	if facilitator == "" {
 		facilitator = "https://x402.org/facilitator"
@@ -113,6 +115,7 @@ x402:
 	if pr["success"] != true || !strings.HasPrefix(txHash, "0x") {
 		t.Fatalf("settlement: %v", pr)
 	}
+	t.Logf("settled on Base Sepolia: transaction %s, payer %s, pay_to %s", txHash, buyer.Address, payTo)
 	// The transfer is on chain.
 	deadline := time.Now().Add(2 * time.Minute)
 	for {
@@ -303,7 +306,7 @@ func wooREST(t *testing.T, ctx context.Context, env map[string]string, method, p
 		body = bytes.NewReader(b)
 	}
 	req, _ := http.NewRequestWithContext(ctx, method, strings.TrimRight(env["WOO_TEST_BASE_URL"], "/")+"/wp-json/wc/v3"+path, body)
-	req.SetBasicAuth(env["WOO_TEST_CONSUMER_KEY"], env["WOO_TEST_CONSUMER_SECRET"])
+	commerce.WooAuthorize(req, env["WOO_TEST_CONSUMER_KEY"], env["WOO_TEST_CONSUMER_SECRET"])
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

@@ -119,6 +119,19 @@ func (w *wooBackend) do(req *http.Request, out any, hdr *http.Header) error {
 	return nil
 }
 
+// WooAuthorize authenticates a WooCommerce REST v3 request the way the driver
+// does: HTTP Basic over https, OAuth 1.0a over http. The live conformance tests
+// use it to inspect orders and issue refunds.
+func WooAuthorize(req *http.Request, key, secret string) {
+	if req.URL.Scheme == "https" {
+		req.SetBasicAuth(key, secret)
+		return
+	}
+	q := req.URL.Query()
+	oauthSign(req.Method, req.URL, q, key, secret, time.Now())
+	req.URL.RawQuery = q.Encode()
+}
+
 // oauthSign adds OAuth 1.0a one-legged parameters (wc3/_authentication.md:295-369):
 // HMAC-SHA256, key = secret + "&", base = METHOD&enc(URL)&enc(sorted params),
 // oauth_version omitted, body not signed.

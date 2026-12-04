@@ -25,7 +25,7 @@ services:
       retries: 30
 
   wordpress:
-    image: wordpress:6-php8.3-apache
+    image: wordpress:php8.3-apache   # WooCommerce needs WordPress 7+
     depends_on:
       db: {condition: service_healthy}
     environment:
@@ -56,6 +56,7 @@ services:
       WORDPRESS_DB_NAME: wordpress
       WORDPRESS_DB_USER: wordpress
       WORDPRESS_DB_PASSWORD: ${DB_PASSWORD}
+      WP_CLI_CACHE_DIR: /tmp/wp-cli-cache
     volumes:
       - wp:/var/www/html
       - ./wp:/testbed:ro

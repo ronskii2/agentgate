@@ -2,12 +2,14 @@
 # One-shot store setup for the test bed (wp-cli). Idempotent: safe to re-run.
 set -eu
 cd /var/www/html
+# WooCommerce needs more than the image's 128 MB PHP memory limit under wp-cli.
+wp() { php -d memory_limit=512M /usr/local/bin/wp "$@"; }
 : "${PUBLIC_URL:=https://shop.localhost:8443}"
 
 until wp db check >/dev/null 2>&1; do sleep 2; done
 wp core is-installed || wp core install --url="$PUBLIC_URL" --title="AgentGate Test Shop" \
   --admin_user=admin --admin_password="$WP_ADMIN_PASSWORD" --admin_email=admin@example.com --skip-email
-wp rewrite structure '/%postname%/' --hard
+wp rewrite structure '/%postname%/'
 wp plugin install woocommerce woocommerce-gateway-stripe --activate
 
 wp option update woocommerce_currency USD
