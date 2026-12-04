@@ -693,8 +693,25 @@ func (c *Core) RetryFailedFulfillments(ctx context.Context) error {
 					}
 				}
 			} else if strings.HasPrefix(it.piID, "x402:") {
-				// x402 refunds are tracked in refund_ledger; mark resolved once present.
-				resolved = true
+				// Only mark resolved once a matching refund_ledger row actually exists.
+				txRef := strings.TrimPrefix(it.piID, "x402:")
+				var exists int
+				if c.DB.QueryRowContext(ctx, `SELECT 1 FROM refund_ledger WHERE original_tx = ? OR receipt_id IN (
+					SELECT id FROM payment_receipts WHERE route_target = ? AND state = 'settled'
+				) LIMIT 1`, txRef, "mcp:commerce:"+it.sessID).Scan(&exists) == nil && exists == 1 {
+					resolved = true
+				} else {
+					var receiptID int64
+					if c.DB.QueryRowContext(ctx, `SELECT id FROM payment_receipts WHERE (tx_hash = ? OR route_target = ?) AND state = 'settled' ORDER BY id DESC LIMIT 1`, txRef, "mcp:commerce:"+it.sessID).Scan(&receiptID) == nil && receiptID > 0 {
+						c.recordX402Refund(ctx, receiptID, "order_deleted_after_x402_payment")
+						if c.DB.QueryRowContext(ctx, `SELECT 1 FROM refund_ledger WHERE receipt_id = ? LIMIT 1`, receiptID).Scan(&exists) == nil && exists == 1 {
+							resolved = true
+						}
+					}
+					if !resolved {
+						lastErr = "x402 refund_ledger entry not found"
+					}
+				}
 			}
 		case "cancel_hold_failed":
 			if c.Stripe != nil && strings.HasPrefix(it.piID, "pi_") {
@@ -721,8 +738,12 @@ func (c *Core) RetryFailedFulfillments(ctx context.Context) error {
 				cancel()
 			}
 		case "mark_paid_failed":
-			if s, err := loadSession(ctx, c.DB, it.sessID); err == nil && (s == nil || s.State == StateCompleted || s.State == StateCanceled) {
-				resolved = true
+			// Only close once the session is actually completed with a persisted order;
+			// canceled sessions must keep the alert open for operator inspection.
+			if s, err := loadSession(ctx, c.DB, it.sessID); err == nil && s != nil && s.State == StateCompleted {
+				if ord, oerr := loadOrder(ctx, c.DB, "checkout_session_id", it.sessID); oerr == nil && ord != nil {
+					resolved = true
+				}
 			}
 		}
 		if resolved {

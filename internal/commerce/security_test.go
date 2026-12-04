@@ -471,6 +471,14 @@ func TestCancelLocksBeforeStripeAndRefundedPINeverFulfills(t *testing.T) {
 		done <- cp
 	}()
 	<-cancelInFlight
+	// While Cancel is waiting on Stripe, the session lease must be in the future (~120s, not 0).
+	var lease int64
+	if err := c.DB.QueryRowContext(ctx, `SELECT coalesce(lease_expires_at, 0) FROM checkout_sessions WHERE id = ?`, s.ID).Scan(&lease); err != nil {
+		t.Fatal(err)
+	}
+	if lease < store.Now()+60 {
+		t.Fatalf("Cancel lease_expires_at = %d, expected at least +60s from now (%d)", lease, store.Now())
+	}
 	if _, cp := c.Complete(ctx, actor, s.ID, PaymentInput{Provider: "stripe_spt", SPTToken: "spt_1"}); cp == nil || cp.Status != 409 {
 		t.Fatalf("concurrent Complete during Cancel must get 409, got %v", cp)
 	}
@@ -483,5 +491,39 @@ func TestCancelLocksBeforeStripeAndRefundedPINeverFulfills(t *testing.T) {
 	pi := &PaymentIntent{LatestCharge: json.RawMessage(`{"id":"ch_1","refunded":true,"amount_refunded":500}`)}
 	if !pi.IsRefunded() || pi.ChargeID() != "ch_1" {
 		t.Fatalf("IsRefunded=%v ChargeID=%q", pi.IsRefunded(), pi.ChargeID())
+	}
+}
+
+func TestUltraReviewFixesFailedFulfillmentsAndSameOrigin(t *testing.T) {
+	if !sameOriginURL("http://127.0.0.1:8089", "http://127.0.0.1:8089/wp-json") {
+		t.Fatal("sameOriginURL must match identical scheme/host/port")
+	}
+	if sameOriginURL("https://external-woo.example.com", "http://127.0.0.1:8089") {
+		t.Fatal("sameOriginURL must reject external host (never leak bypass token)")
+	}
+
+	c := newTestCommerceCore(t, nil, nil)
+	ctx := context.Background()
+	now := store.Now()
+	// Canceled session with mark_paid_failed must NOT auto-resolve.
+	s := &Session{ID: "cs_mpf", Protocol: ProtoACP, ActorHash: "h", State: StateCanceled, Currency: "USD", ExpiresAt: now + 600}
+	if err := saveSession(ctx, c.DB, s); err != nil {
+		t.Fatal(err)
+	}
+	_, err := c.DB.ExecContext(ctx, `INSERT INTO failed_fulfillments (checkout_session_id, payment_intent_id, stage, payload_json, next_retry_at, created_at)
+		VALUES ('cs_mpf', 'pi_1', 'mark_paid_failed', '{}', ?, ?),
+		       ('cs_x402', 'x402:0xmissing', 'auto_refund_failed', '{}', ?, ?)`, now-10, now-10, now-10, now-10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RetryFailedFulfillments(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var open int
+	if err := c.DB.QueryRowContext(ctx, `SELECT count(*) FROM failed_fulfillments WHERE resolved = 0`).Scan(&open); err != nil {
+		t.Fatal(err)
+	}
+	if open != 2 {
+		t.Fatalf("expected both mark_paid_failed (canceled session) and missing x402 refund_ledger to stay open, got open=%d", open)
 	}
 }

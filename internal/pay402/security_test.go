@@ -2,6 +2,7 @@ package pay402
 
 import (
 	"context"
+	"net/http"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -180,5 +181,16 @@ func TestAllowedMethodsForPathBlocksUnmatchedMethods(t *testing.T) {
 	}
 	if allowed := e.AllowedMethodsForPath("/free/page"); len(allowed) != 0 {
 		t.Fatalf("AllowedMethodsForPath(/free/page) = %v, want empty", allowed)
+	}
+	// CORS preflight OPTIONS is recognized while bare OPTIONS is not.
+	preflight, _ := http.NewRequest(http.MethodOptions, "https://example.test/premium/article", nil)
+	preflight.Header.Set("Origin", "https://app.example.test")
+	preflight.Header.Set("Access-Control-Request-Method", "GET")
+	if !isCORSPreflight(preflight) {
+		t.Fatal("expected CORS preflight OPTIONS to be recognized")
+	}
+	bareOpt, _ := http.NewRequest(http.MethodOptions, "https://example.test/premium/article", nil)
+	if isCORSPreflight(bareOpt) {
+		t.Fatal("bare OPTIONS without Origin/ACRM must not be treated as CORS preflight")
 	}
 }

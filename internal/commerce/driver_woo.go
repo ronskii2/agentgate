@@ -285,8 +285,14 @@ func (w *wooBackend) SyncCatalog(ctx context.Context) ([]Offer, error) {
 				}
 			}
 		}
-		if len(ps) < 100 || len(out) >= 50000 {
+		if len(out) >= 50000 {
+			return nil, fmt.Errorf("woocommerce: catalog reached 50000 offer cap; refusing partial sync")
+		}
+		if len(ps) < 100 {
 			break
+		}
+		if page == 500 {
+			return nil, fmt.Errorf("woocommerce: catalog exceeded 500 pages; refusing partial sync")
 		}
 	}
 	return out, nil

@@ -371,7 +371,8 @@ func (e *Engine) Begin(ctx context.Context, p *Payment, o Offer, r *Rule, route,
 	}
 	if !vr.IsValid {
 		e.finish(c, StateAborted, "", "verify: "+vr.InvalidReason)
-		e.aborts.Add("payer|" + payerKey)
+		// Throttle only by caller IP subnet before the payer signature is verified,
+		// so forged payloads cannot DoS an innocent wallet address.
 		e.RecordIPAbort(ip)
 		c.Release()
 		return nil, &Failure{Status: http.StatusPaymentRequired, Reason: nonEmpty(vr.InvalidReason, "payment_invalid")}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -87,6 +88,13 @@ func (l *Layer) Start(ctx context.Context, wg *sync.WaitGroup) {
 // Close implements gateway.Layer.
 func (l *Layer) Close() { engines.Delete(l.site) }
 
+// isCORSPreflight reports whether r is a browser CORS preflight request.
+func isCORSPreflight(r *http.Request) bool {
+	return r.Method == http.MethodOptions &&
+		r.Header.Get("Origin") != "" &&
+		r.Header.Get("Access-Control-Request-Method") != ""
+}
+
 // Handle implements gateway.HTTPLayer.
 func (l *Layer) Handle(w http.ResponseWriter, r *http.Request, rest caddyhttp.Handler, rc *gateway.ReqCtx) (bool, error) {
 	e := l.e
@@ -96,16 +104,24 @@ func (l *Layer) Handle(w http.ResponseWriter, r *http.Request, rest caddyhttp.Ha
 	}
 	rule := e.MatchHTTP(r.Method, r.URL.Path)
 	if rule == nil {
-		if !e.Cfg.DryRun {
-			if allowed := e.AllowedMethodsForPath(r.URL.Path); len(allowed) > 0 {
-				rc.Protocol = "x402"
-				rc.ErrorCode = "method_not_allowed"
-				w.Header().Set("Allow", strings.Join(allowed, ", "))
-				writeJSON(w, http.StatusMethodNotAllowed, map[string]any{
-					"error":   "method_not_allowed",
-					"allowed": allowed,
-				})
-				return true, nil
+		if !e.Cfg.DryRun && !isCORSPreflight(r) {
+			cleanPath := gateway.NormalizePath(r.URL.Path)
+			isMCP := l.site.Cfg.MCP.Enabled && cleanPath == gateway.NormalizePath(l.site.Cfg.MCP.Path)
+			if !isMCP {
+				if allowed := e.AllowedMethodsForPath(r.URL.Path); len(allowed) > 0 {
+					protectsRead := slices.Contains(allowed, http.MethodGet) || slices.Contains(allowed, http.MethodHead)
+					isRead := r.Method == http.MethodGet || r.Method == http.MethodHead
+					if protectsRead || !isRead {
+						rc.Protocol = "x402"
+						rc.ErrorCode = "method_not_allowed"
+						w.Header().Set("Allow", strings.Join(allowed, ", "))
+						writeJSON(w, http.StatusMethodNotAllowed, map[string]any{
+							"error":   "method_not_allowed",
+							"allowed": allowed,
+						})
+						return true, nil
+					}
+				}
 			}
 		}
 		return false, nil

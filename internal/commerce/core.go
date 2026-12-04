@@ -449,7 +449,7 @@ func (c *Core) Cancel(ctx context.Context, a Actor, id string) (*Session, *Probl
 		// an order whose payment is being canceled or refunded.
 		s.State = StateProcessing
 		s.SagaStep = StepCompensating
-		s.LeaseExpiresAt = store.Now() + int64(sagaLease/time.Second)
+		s.LeaseExpiresAt = store.Now() + sagaLease
 		if err := saveSession(ctx, c.DB, s); err != nil {
 			if errors.Is(err, errSessionConflict) {
 				return nil, &Problem{Status: 409, Type: "invalid_request", Code: "conflict", Message: "the checkout session was modified concurrently; retry", RetryAfter: 2}

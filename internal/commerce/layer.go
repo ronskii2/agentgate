@@ -85,10 +85,14 @@ func NewCore(s *gateway.Site) (*Core, error) {
 	case config.DriverWooCommerce:
 		wooBase := strings.TrimRight(cm.WooCommerce.BaseURL, "/")
 		wooHost := ""
-		if s.Cfg.UpstreamFastCGI != "" && s.Upstream != nil && strings.EqualFold(wooBase, s.Upstream.Base.String()) {
-			wooHost = s.Upstream.Host
+		wooBypass := ""
+		if s.Upstream != nil && sameOriginURL(wooBase, s.Upstream.Base.String()) {
+			if s.Cfg.UpstreamFastCGI != "" {
+				wooHost = s.Upstream.Host
+			}
+			wooBypass = s.BypassToken
 		}
-		c.Backend = &wooBackend{db: s.DB, base: wooBase, host: wooHost, bypassToken: s.BypassToken,
+		c.Backend = &wooBackend{db: s.DB, base: wooBase, host: wooHost, bypassToken: wooBypass,
 			keyEnv: cm.WooCommerce.ConsumerKeyEnv, secretEnv: cm.WooCommerce.ConsumerSecretEnv,
 			currency: cm.Currency, client: &http.Client{Timeout: 30 * time.Second}, now: time.Now}
 	case "webhook":
@@ -281,4 +285,32 @@ func (l *Layer) Handle(w http.ResponseWriter, r *http.Request, _ caddyhttp.Handl
 		c.ServeOrderPage(w, r, strings.TrimPrefix(p, "/_agentgate/orders/"))
 	}
 	return true, nil
+}
+
+// sameOriginURL reports whether two HTTP(S) URLs share the same scheme, hostname
+// and effective port so internal sidecar bypass tokens are never sent to external hosts.
+func sameOriginURL(a, b string) bool {
+	ua, ea := url.Parse(a)
+	ub, eb := url.Parse(b)
+	if ea != nil || eb != nil || ua.Host == "" || ub.Host == "" {
+		return false
+	}
+	sa, sb := strings.ToLower(ua.Scheme), strings.ToLower(ub.Scheme)
+	if sa != sb {
+		return false
+	}
+	normPort := func(scheme, p string) string {
+		if p != "" {
+			return p
+		}
+		if scheme == "https" {
+			return "443"
+		}
+		if scheme == "http" {
+			return "80"
+		}
+		return ""
+	}
+	return strings.EqualFold(ua.Hostname(), ub.Hostname()) &&
+		normPort(sa, ua.Port()) == normPort(sb, ub.Port())
 }

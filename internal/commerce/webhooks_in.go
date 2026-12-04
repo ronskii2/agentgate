@@ -88,7 +88,11 @@ func (c *Core) ServeWooWebhook(w http.ResponseWriter, r *http.Request) {
 		}())
 	})
 	if errors.Is(err, errOrderPending) {
-		w.WriteHeader(http.StatusServiceUnavailable)
+		// WooCommerce does not retry 5xx webhooks and disables a webhook after 5
+		// consecutive failures. Acknowledge with 202 so the webhook stays active;
+		// the checkout saga will record the initial order state on finalization.
+		c.Log.Info("commerce: WooCommerce webhook arrived while session is still processing; acknowledging 202", zap.Int64("order", o.ID))
+		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 	if err != nil {

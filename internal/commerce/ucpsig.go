@@ -380,24 +380,32 @@ func (a *UCPAuth) Verify(ctx context.Context, r *http.Request, scheme string, bo
 	var profFetched bool
 	fail := &ucpFailure{401, "key_not_found", "no trusted key matches the signature keyid"}
 	for _, sig := range sigs {
-		if t := sig.StringParam("tag"); t != "" && t != "web-bot-auth" {
+		tag := sig.StringParam("tag")
+		if tag != "" && tag != "web-bot-auth" {
 			continue
 		}
 		created, okC := sig.IntParam("created")
 		expires, okE := sig.IntParam("expires")
-		if !okC || !okE {
-			fail = &ucpFailure{401, "signature_invalid", "created and expires signature parameters are required"}
+		// Per the frozen UCP specification, created and expires are mandatory for
+		// Web Bot Auth signatures (tag="web-bot-auth") and optional on plain UCP
+		// RFC 9421 signatures; when present, their bounds are always enforced.
+		if tag == "web-bot-auth" && (!okC || !okE) {
+			fail = &ucpFailure{401, "signature_invalid", "created and expires signature parameters are required for web-bot-auth"}
 			continue
 		}
-		if time.Unix(expires, 0).Before(now) {
+		if okE && time.Unix(expires, 0).Before(now) {
 			fail = &ucpFailure{401, "signature_invalid", "the signature has expired"}
 			continue
 		}
-		if time.Unix(created, 0).After(now.Add(ucpClockSkew)) {
+		if okC && time.Unix(created, 0).After(now.Add(ucpClockSkew)) {
 			fail = &ucpFailure{401, "signature_invalid", "signature created time is in the future"}
 			continue
 		}
-		if expires <= created || time.Unix(expires, 0).Sub(time.Unix(created, 0)) > maxUCPSigAge || now.Sub(time.Unix(created, 0)) > maxUCPSigAge {
+		if okC && now.Sub(time.Unix(created, 0)) > maxUCPSigAge {
+			fail = &ucpFailure{401, "signature_invalid", "signature is older than 24h"}
+			continue
+		}
+		if okC && okE && (expires <= created || time.Unix(expires, 0).Sub(time.Unix(created, 0)) > maxUCPSigAge) {
 			fail = &ucpFailure{401, "signature_invalid", "signature lifetime exceeds 24h"}
 			continue
 		}
