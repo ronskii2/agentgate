@@ -1,0 +1,183 @@
+# Phase checklist and acceptance gates
+
+Every requirement of [`SPEC.md`](SPEC.md) is listed here exactly once, assigned to the
+phase that must deliver it. A phase is **closed** only when every item of that phase is
+checked and the gate procedure below has been run.
+
+## Gate procedure (run at the end of every phase)
+
+1. Re-read the SPEC sections referenced by the phase, line by line.
+2. For every item of the phase, fill in **Evidence**: the file/package that implements
+   it and the test that proves it (`pkg/foo/bar_test.go:TestX`). An item without a test
+   is not done, unless it is marked `doc` (documentation-only) or `live` (covered only by
+   `make conformance-live`).
+3. Run `make test` and `make conformance-offline` with the network disabled
+   (from Phase 1 on). Record the commit hash in the phase log at the bottom.
+4. Run the axiom checks (A1–A5) — they apply to every phase.
+5. Anything deliberately deferred is written in the **Deviations** table with a reason
+   and the phase that picks it up. Silent omissions are not allowed.
+6. Re-check items of earlier phases that the current phase touched (regressions).
+
+Legend: `[ ]` not started · `[~]` in progress · `[x]` done with evidence · `[-]` deviation (see table).
+
+## Cross-cutting axioms (checked at every gate) — SPEC §2
+
+| ID | Requirement | Evidence |
+| --- | --- | --- |
+| [ ] A1 | No hand-written HTTP/TLS server, reverse proxy or FastCGI; everything goes through Caddy v2 (`caddycmd`) | |
+| [ ] A2 | Zero LLM calls anywhere in the gateway; all processing deterministic | |
+| [ ] A3 | Non-custodial: no merchant private keys, no raw card data stored anywhere | |
+| [ ] A4 | `CGO_ENABLED=0`; no network access at startup; all reference data via `go:embed` | |
+| [ ] A5 | `PRAGMA secure_delete = ON` on every SQLite connection; PII never logged | |
+| [ ] A6 | All code, comments, docs and commit messages in English | |
+| [ ] A7 | Protocol field names / schemas / error codes taken only from `testdata/specs/upstream/` (never from memory) | |
+
+## Phase 0 — Frozen primary sources (SPEC §7.2)
+
+| ID | Requirement | Evidence |
+| --- | --- | --- |
+| [ ] P0.1 | `scripts/fetch_specs.sh` downloads all sources into `testdata/specs/upstream/` | |
+| [ ] P0.2 | `testdata/specs/MANIFEST.lock.json`: exact source URL, commit/tag, date, `sha256` per file | |
+| [ ] P0.3 | Script verifies `sha256` against the manifest (re-run is reproducible) | |
+| [ ] P0.4 | x402 v2: `specs/x402-specification-v2.md` from `coinbase/x402` | |
+| [ ] P0.5 | x402 MCP transport: `specs/transports-v2/mcp.md`; payment-required signal format fixed from the reference package | |
+| [ ] P0.6 | x402 v1 spec (needed for v1 compatibility, SPEC header) | |
+| [ ] P0.7 | ACP `2026-04-17`: spec + OpenAPI/JSON schemas, product feed schema, MCP binding | |
+| [ ] P0.8 | Stripe `shared_payment_granted_token` docs: exact API version header and `capture_method` behavior | |
+| [ ] P0.9 | UCP `2026-08-25`: spec + JSON schemas, `/.well-known/ucp`, `ES256` key placement, `3DS2` escalation | |
+| [ ] P0.10 | IETF Web Bot Auth drafts (`draft-meunier-web-bot-auth-architecture` + related) | |
+| [ ] P0.11 | RFC 9421 text and its test vectors | |
+| [ ] P0.12 | `testdata/specs/SPEC_LOCK_NOTES.md`: every emitter cross-checked against sources; every difference vs SPEC.md recorded (upstream wins) | |
+| [ ] P0.13 | Confirm Stripe API version for `stripe.api_version_header` (SPEC §6 placeholder `2026-03-31.basil`) | |
+| [ ] P0.14 | Confirm USDC preset parameters (address, EIP-712 name/version, decimals) against primary sources | |
+
+## Phase 1 — Core, adapter, storage, content (SPEC §7.3)
+
+| ID | Requirement | SPEC | Evidence |
+| --- | --- | --- | --- |
+| [ ] P1.1 | `cmd/agentgate` builds a custom Caddy v2 with built-in modules, `CGO_ENABLED=0` | §2.1, §7.3 | |
+| [ ] P1.2 | `agentgate.yaml` config adapter producing Caddy JSON; full schema of §6 parsed | §6 | |
+| [ ] P1.3 | `upstream` (HTTP) and `upstream_fastcgi` + `document_root` (`php_fastcgi`) | §3.1, §6 | |
+| [ ] P1.4 | Multi-domain: many `sites` in one process, isolated per `site_id` | §1.1, §4 | |
+| [ ] P1.5 | `mode: front_proxy` and `mode: sidecar` (`sidecar_listen`) | §3.1 | |
+| [ ] P1.6 | `trusted_proxies` honored for real client IP | §5.1, §6 | |
+| [ ] P1.7 | Sidecar generator: `agentgate init --mode sidecar --server nginx` → `nginx-agentgate.conf` with `listen 127.0.0.1:8089`, no divert to `:8787`, `map $http_accept`, `CDN-Cache-Control: no-store` | §3.2.1 | |
+| [ ] P1.8 | Apache 2.4+ → `apache-agentgate.conf` (`mod_rewrite` + `mod_proxy_http`) with `RewriteCond %{HTTP:X-AgentGate-Internal-Bypass} !=<random_local_token>` | §3.2.1 | |
+| [ ] P1.9 | LiteSpeed/OpenLiteSpeed → `litespeed-agentgate.conf`, same bypass condition | §3.2.1 | |
+| [ ] P1.10 | Outgoing upstream requests carry `Via: 1.1 agentgate` + incremented `X-AgentGate-Hop` (+ bypass token in sidecar) | §3.2.2 | |
+| [ ] P1.11 | Incoming `X-AgentGate-Hop >= 2` → `508 Loop Detected` + remediation log line | §3.2.2, §8.2 | |
+| [ ] P1.12 | Sidecar: `*.md` cache miss (`404`) falls back to the main server | §3.1 | |
+| [ ] P1.13 | SQLite per `site_id`, schema exactly as §4 (all 11 groups of tables, indexes, triggers) | §4 | |
+| [ ] P1.14 | PRAGMAs: WAL, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000`, `secure_delete=ON` on every connection | §2.5, §4 | |
+| [ ] P1.15 | FTS5 external-content tables use `id INTEGER PRIMARY KEY`; search survives `VACUUM` (test) | §4, §8.2 | |
+| [ ] P1.16 | Lazy SQLite opening per site, shared pools (memory budget) | §8.1 | |
+| [ ] P1.17 | `netguard`: SSRF-safe `net.Dialer` blocking private IP ranges for all client-influenced outbound requests | §5.1.5, §7.3 | |
+| [ ] P1.18 | Content sync from `sitemap_url` every `docs_sync_interval`, honoring `exclude_paths` | §6 | |
+| [ ] P1.19 | HTML → Markdown via go-readability + html-to-markdown, deterministic | §2.2, §7.1 | |
+| [ ] P1.20 | CSR/SPA detector → `render_status = 'csr_empty_shell'`, excluded from output; `parse_error` handled | §5.2 | |
+| [ ] P1.21 | `/llms.txt`, `/llms-full.txt` (capped at `max_full_bytes`, 2 MiB), `/llms-{section}.txt` | §1, §5.2 | |
+| [ ] P1.22 | `GET /x.md` served from SQLite only if `/x` exists with `render_status='ok'` and `is_native_md=0`; otherwise pass-through (test with upstream `CHANGELOG.md`) | §5.2, §8.2 | |
+| [ ] P1.23 | `*.md` mirrors and `?_format=md` carry `X-Robots-Tag: noindex, nofollow` | §5.2 | |
+| [ ] P1.24 | `Accept: text/markdown` on regular URLs → `Cache-Control: private, no-store`, `CDN-Cache-Control: no-store`, `Vary: Accept` | §5.2 | |
+| [ ] P1.25 | `Link` header advertising the Markdown alternative (front_proxy) | §3.1 | |
+| [ ] P1.26 | Offline `o200k_base` tokenizer (embedded); `X-Estimated-Tokens: <n>; tokenizer="o200k_base"`; docs state it is approximate for non-OpenAI models | §5.2 | |
+| [ ] P1.27 | Offline test: tokenizer and validators make no network calls | §2.4, §8.2 | |
+| [ ] P1.28 | `html_pass` bot telemetry into `agent_events` (front_proxy only), `retention_days` | §3.1, §4.11, §6 | |
+| [ ] P1.29 | `make test`, `make conformance-offline` skeleton running without network | §8.2 | |
+
+## Phase 2 — Access matrix, botauth, x402, MCP (SPEC §7.3)
+
+| ID | Requirement | SPEC | Evidence |
+| --- | --- | --- | --- |
+| [ ] P2.1 | Step 1: strip all incoming `X-AgentGate-*` headers | §5.1.1 | |
+| [ ] P2.2 | Step 2: explicit `x402.rules` apply to every client; no allowlist bypass (test: `curl -A TelegramBot` and verified search bot get `402`) | §5.1.2, §8.2 | |
+| [ ] P2.3 | Step 3: commerce auth hook point (`/acp/*`, mutating `/ucp/*`) | §5.1.3 | |
+| [ ] P2.4 | Step 4: search-bot allowlist via FCrDNS with real client IP, only `GET`/`HEAD` of free HTML, robots, sitemaps, favicon, RSS | §5.1.4 | |
+| [ ] P2.5 | Link-preview bot allowlist with per-subnet token bucket | §5.1.4 | |
+| [ ] P2.6 | Web Bot Auth (`draft-meunier-*` + RFC 9421), `Signature-Agent` only from `trusted_key_directories` / built-in keys; RFC 9421 test vectors pass | §5.1.5 | |
+| [ ] P2.7 | Embedded token registry: `base-mainnet-usdc`, `base-sepolia-usdc`, `custom` | §5.3 | |
+| [ ] P2.8 | x402 v2 + v1 compatibility on HTTP routes (`match_path`, `methods`) and MCP tools (`match_mcp_tool`) | §1, §5.3 | |
+| [ ] P2.9 | Facilitator drivers via official `coinbase/x402/go`: `x402_testnet` (testnets only), `cdp`, `http_facilitator`; no own relayer | §5.3 | |
+| [ ] P2.10 | `verify_then_settle` only for idempotent bufferable `GET`/`HEAD` (config validation) | §5.3 | |
+| [ ] P2.11 | Per-payer semaphore `(network, asset, payer)`, `max_inflight_per_payer: 1`, 10 s wait queue | §5.3.1 | |
+| [ ] P2.12 | `validBefore` window check (`upstream_timeout + 30s + 5s`) → `402` | §5.3.2 | |
+| [ ] P2.13 | Free-`aborted` limit: 10 upstream 4xx/5xx per 5 min per payer or IP subnet → `429` | §5.3.3 | |
+| [ ] P2.14 | Buffer `2xx` up to `max_buffered_response_bytes` (4 MiB); release only after successful `/settle`; on failure → `failed_settle` + `402` | §5.3.4 | |
+| [ ] P2.15 | Oversized / `text/event-stream` responses require `settle_first` | §5.3.4 | |
+| [ ] P2.16 | Test: 20 concurrent requests, balance for 1 → exactly 1 served; failed `/settle` never leaks buffered `200` | §8.2 | |
+| [ ] P2.17 | `settle_first`: verify+settle first; upstream gets `Idempotency-Key: agw_rcpt_{receipt_id}`, `X-AgentGate-Paid`, `X-AgentGate-Payer` | §5.3 | |
+| [ ] P2.18 | Upstream 5xx/timeout → `retry_vouchers` (TTL `voucher_ttl_hours`, 168h), signed `AgentGate-Retry-Voucher` header / `result._meta["x402/retry-voucher"]`; redemption reuses the same `Idempotency-Key` | §5.3 | |
+| [ ] P2.19 | `POST /_agentgate/x402/request-refund` → `refund_ledger` (`client_requested_refund`) | §5.3 | |
+| [ ] P2.20 | `payment_receipts` state machine incl. unique `(network, asset, payer, nonce)` replay protection | §4.8 | |
+| [ ] P2.21 | Metric `agentgate_x402_refunds_due_total` on `metrics_listen` | §5.3, §6 | |
+| [ ] P2.22 | `x402` for physical goods disabled by default | §2.3 | |
+| [ ] P2.23 | MCP server on official Go SDK, Streamable HTTP at `mcp.path` | §5.4 | |
+| [ ] P2.24 | MCP search tools over docs (`resources_fts`) and catalog (`offers_fts`) | §1 | |
+| [ ] P2.25 | OpenAPI 3.0/3.1 import (libopenapi) into `operations`; only `GET` by default; `allow_write_ops` / `allow_destructive_ops` allowlists | §5.4 | |
+| [ ] P2.26 | `auth_mode`: x402 → `static_key` (`static_auth_header`/`static_auth_env`, `X-AgentGate-Payer`); free + `security` → `passthrough_bearer`; else `none` | §5.4 | |
+| [ ] P2.27 | Validator warning for `static_key` on `/me`, `/user`, `/account`-like paths | §5.4 | |
+| [ ] P2.28 | x402 inside MCP per `transports-v2/mcp.md` (`params._meta["x402/payment"]`, `result._meta["x402/payment-response"]`), passes native-client check | §5.4 | |
+| [ ] P2.29 | All x402 responses validated against frozen schemas in `conformance-offline` | §8.2 | |
+
+## Phase 3 — Commerce core, saga, workers (SPEC §7.3)
+
+| ID | Requirement | SPEC | Evidence |
+| --- | --- | --- | --- |
+| [ ] P3.1 | Merchant profile mandatory (all 8 fields) — config validation; included in ACP feed and checkout responses | §5.5 | |
+| [ ] P3.2 | Catalog drivers: `json_ld`, `woocommerce`, `webhook`, `digital`; sync every `catalog_sync_interval` | §6 | |
+| [ ] P3.3 | `offer_id` derivation rules (WooCommerce `wc_{pid}_{vid}`; JSON-LD gtin → sku → @id → URL hash) | §4.2 | |
+| [ ] P3.4 | ACP signed product feed export at `feed_export_path` (ndjson.gz) protected by `feed_read_token_env` | §1, §6 | |
+| [ ] P3.5 | ACP 5 checkout session endpoints + order lifecycle per frozen `2026-04-17` schema | §1, §5.5 | |
+| [ ] P3.6 | `/acp/*` auth: Bearer from `allowed_keys_env` and/or ACP request signature; anonymous → `401` | §5.5 | |
+| [ ] P3.7 | UCP: `/.well-known/ucp`, `/.well-known/jwks.json` (`ES256`, `ucp_signing_key_file`), checkout per frozen `2026-08-25` schema | §1, §5.5 | |
+| [ ] P3.8 | Mutating `/ucp/*` require RFC 9421 signature from trusted registry (except stateless `json_ld`) | §5.5 | |
+| [ ] P3.9 | `max_open_sessions_per_actor` (5) via `actor_key_hash`; idle session TTL 15 min | §5.5 | |
+| [ ] P3.10 | MCP commerce tools aligned with the ACP MCP binding: physical → `continue_url`; digital → x402 in `_meta` allowed | §5.4 | |
+| [ ] P3.11 | `stock_reservations` for `digital` driver and limits | §4.5 | |
+| [ ] P3.12 | Idempotency keys with lease (`idempotency_keys`) on mutating commerce endpoints | §4.7 | |
+| [ ] P3.13 | Saga step 1 `creating_pending_order`: lookup by `_agentgate_session_id`, else `POST /wc/v3/orders` `pending`, `set_paid:false`; commit id immediately | §5.5.1 | |
+| [ ] P3.14 | Saga step 2 `verifying_totals`: compare with Store API cart total; mismatch ≥1 minor unit → cancel order, error before Stripe | §5.5.2 | |
+| [ ] P3.15 | Saga step 3 `charging_payment`: versioned Stripe client, `rk_*` only, `Idempotency-Key: agw_pi_{session.id}`, `shared_payment_granted_token` | §5.5.3 | |
+| [ ] P3.16 | `requires_action` → `escalated` (UCP `requires_escalation` + `continue_url`; ACP per schema), pending order kept | §5.5.3 | |
+| [ ] P3.17 | `requires_capture` → `capturing_payment`; capture failure → cancel hold + cancel order | §5.5.3 | |
+| [ ] P3.18 | Saga step 4 `marking_order_paid`: `latest_charge` (`expand[]`), `PUT` with `processing`, `transaction_id=ch_…`, `_stripe_intent_id`, `_stripe_charge_captured=yes` | §5.5.4 | |
+| [ ] P3.19 | `saga_reconciler` by `lease_expires_at`: Stripe PI + Woo order state; drive to `processing`; deleted order → `POST /v1/refunds` or `failed_fulfillments` | §5.5.5 | |
+| [ ] P3.20 | `POST /_agentgate/webhooks/woocommerce` with `X-WC-Webhook-Signature`; `webhook` driver events | §5.5 | |
+| [ ] P3.21 | `orders` table + `webhook_outbox` transactional outbox with retries and `dead_letter` | §4.6, §5.5 | |
+| [ ] P3.22 | Worker `stale_lease_reaper` (idempotency leases, `verifying`→`aborted`, `settling` reconcile, wake saga) | §5.6.1 | |
+| [ ] P3.23 | Worker `session_and_voucher_gc` (expire sessions, release reservations, vouchers → `refund_due`) | §5.6.2 | |
+| [ ] P3.24 | Worker `pii_scrubber` (`[REDACTED]` in sessions/outbox/failed_fulfillments, delete expired idempotency rows, `wal_checkpoint(TRUNCATE)`), `pii_retention_hours` | §2.5, §5.6.3 | |
+| [ ] P3.25 | All workers run every 60 s and immediately at start | §5.6 | |
+| [ ] P3.26 | Caddy log filter masking auth, payment headers and buyer fields | §5.6.3 | |
+| [ ] P3.27 | Test: no test shipping-address bytes in `.db` and `-wal` after scrub, in all tables | §8.2 | |
+| [ ] P3.28 | All ACP/UCP responses validated against frozen schemas in `conformance-offline` | §8.2 | |
+
+## Phase 4 — CLI, examples, release (SPEC §7.3)
+
+| ID | Requirement | SPEC | Evidence |
+| --- | --- | --- | --- |
+| [ ] P4.1 | `agentgate audit` with 4 site profiles, no manipulative penalties; prints the honest boundaries of §1.2 | §1.2, §7.3 | |
+| [ ] P4.2 | `agentgate init` (incl. `--mode sidecar --server nginx|apache|litespeed`) | §3.2, §7.3 | |
+| [ ] P4.3 | `agentgate validate`: rejects placeholder `pay_to`/known example addresses when `dry_run:false`; merchant profile; `rk_*` key shape; `--online` checks `name()/version()/decimals()` over RPC | §5.3, §5.5, §6 | |
+| [ ] P4.4 | `agentgate sync` | §7.3 | |
+| [ ] P4.5 | `agentgate refunds` (`list`, mark `refunded_manually` with `refund_tx`) | §5.3, §7.3 | |
+| [ ] P4.6 | `agentgate top` (bubbletea TUI over `agent_events`) | §7.1, §7.3 | |
+| [ ] P4.7 | `examples/` test beds, including `examples/02-woocommerce-full` | §7.3, §8.2 | |
+| [ ] P4.8 | `.goreleaser.yaml` + own Homebrew tap (`brew install <org>/tap/agentgate`); distroless OCI image | §7.3, §8.1 | |
+| [ ] P4.9 | `make bench` (vegeta 1000 RPS / 100 conns / 60 s): HTML overhead p99 ≤ 1.5 ms vs stock Caddy; `*.md` p99 ≤ 3.0 ms | §8.1 | |
+| [ ] P4.10 | Memory: ≤ 120 MiB idle (1 site, 10k pages, 50k offers), ≤ +15 MiB per extra site | §8.1 | |
+| [ ] P4.11 | Sizes: binary ≤ 95 MiB; image layer ≤ 40 MiB compressed, ≤ 100 MiB uncompressed | §8.1 | |
+| [ ] P4.12 | `make conformance-live`: exits 2 without `STRIPE_RESTRICTED_TEST_KEY`, `BASE_SEPOLIA_RPC_URL`, `X402_TEST_BUYER_KEY`; `go test` skips | §8.2.2 | |
+| [ ] P4.13 | Live: real x402 payment on Base Sepolia (`"USDC"` domain) | §8.2.2 | live |
+| [ ] P4.14 | Live: Woo + Stripe test order, totals match, `ch_…` in `transaction_id`, real refund with `api_refund:true`, no `Transaction ID is missing` | §8.2.2 | live |
+| [ ] P4.15 | Docs: honest boundaries (§1.2), tokenizer approximation note, operator guides for both modes | §1.2, §5.2 | doc |
+
+## Deviations
+
+| ID | What | Why | Picked up in |
+| --- | --- | --- | --- |
+
+## Phase log
+
+| Phase | Closed on | Commit | Notes |
+| --- | --- | --- | --- |

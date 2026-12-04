@@ -1,0 +1,19 @@
+# Build output
+/dist/
+/bin/
+/agentgate
+
+# Local data and secrets
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+*.pem
+!testdata/**/*.pem
+
+# Tooling
+.idea/
+.vscode/
+*.swp
+coverage.out
