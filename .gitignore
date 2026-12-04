@@ -14,6 +14,11 @@
 *.pem
 !testdata/**/*.pem
 
+# Optional vendor reference docs fetched via ./scripts/fetch_specs.sh --vendor
+testdata/specs/upstream/stripe/
+testdata/specs/upstream/woocommerce-rest-v3/
+testdata/specs/upstream/woocommerce-store-api/
+
 # Tooling
 .idea/
 .vscode/

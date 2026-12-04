@@ -4,7 +4,8 @@
 # testdata/specs/MANIFEST.lock.json (source URL, commit/tag, fetch date, sha256).
 #
 # Usage:
-#   scripts/fetch_specs.sh            download everything and rewrite the manifest
+#   scripts/fetch_specs.sh            download open specs and rewrite the manifest
+#   scripts/fetch_specs.sh --vendor   download optional Stripe/WooCommerce docs (gitignored)
 #   scripts/fetch_specs.sh --verify   offline: check every frozen file against the manifest
 #
 # Requirements: bash, curl, sha256sum (or shasum).
@@ -12,6 +13,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SOURCES="$ROOT/scripts/specs.sources"
+VENDOR_SOURCES="$ROOT/scripts/specs.vendor.sources"
 OUT="$ROOT/testdata/specs/upstream"
 MANIFEST="$ROOT/testdata/specs/MANIFEST.lock.json"
 UA="agentgate-spec-fetch (+https://github.com/ronskii2/agentgate)"
@@ -87,8 +89,30 @@ fetch() {
   echo "fetch: ${#entries[@]} files frozen into $OUT"
 }
 
+fetch_vendor() {
+  local kind group a b c url dest ref repo count=0
+  [ -f "$VENDOR_SOURCES" ] || { echo "fetch: $VENDOR_SOURCES not found" >&2; exit 1; }
+  while IFS='|' read -r kind group a b c; do
+    case "$kind" in ''|\#*) continue ;; esac
+    if [ "$kind" = "gh" ]; then
+      repo="$a"; ref="$b"; dest="$group/$c"
+      url="https://raw.githubusercontent.com/$repo/$ref/$c"
+    elif [ "$kind" = "url" ]; then
+      repo=""; ref="$a"; dest="$group/$b"; url="$c"
+    else
+      echo "fetch: unknown source kind '$kind'" >&2; exit 1
+    fi
+    mkdir -p "$OUT/$(dirname "$dest")"
+    echo "GET $url"
+    curl -fsSL --retry 3 -A "$UA" -H 'Accept-Language: en-US' -o "$OUT/$dest" "$url"
+    count=$((count + 1))
+  done < "$VENDOR_SOURCES"
+  echo "fetch: $count optional vendor reference files downloaded into $OUT (gitignored)"
+}
+
 case "${1:-}" in
   --verify) verify ;;
+  --vendor) fetch_vendor ;;
   "") fetch ;;
-  *) echo "usage: $0 [--verify]" >&2; exit 2 ;;
+  *) echo "usage: $0 [--verify|--vendor]" >&2; exit 2 ;;
 esac

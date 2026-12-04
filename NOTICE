@@ -3,30 +3,36 @@ Copyright 2026 AgentGate Contributors
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
-This product incorporates or implements specifications and libraries from the following
-third-party projects:
+Third-party components and open protocol specifications included in this repository:
 
-1. Caddy v2 (https://github.com/caddyserver/caddy)
+1. Caddy v2
+   https://github.com/caddyserver/caddy
    Licensed under the Apache License, Version 2.0.
 
-2. Agentic Commerce Protocol (ACP) (https://github.com/agentic-commerce-protocol/agentic-commerce-protocol)
-   Specification and JSON Schemas licensed under the Apache License, Version 2.0.
+2. x402 Protocol Specifications and Go SDK
+   https://github.com/coinbase/x402
+   https://github.com/x402-foundation/x402
+   Frozen copies under testdata/specs/upstream/x402/ and
+   testdata/specs/upstream/x402-foundation-go-v2.33.0/.
+   Licensed under the Apache License, Version 2.0.
 
-3. Universal Commerce Protocol (UCP) (https://github.com/Universal-Commerce-Protocol/ucp)
-   Specification and JSON Schemas licensed under the Apache License, Version 2.0.
+3. Agentic Commerce Protocol (ACP)
+   https://github.com/agentic-commerce-protocol/agentic-commerce-protocol
+   Frozen schemas and specifications under testdata/specs/upstream/acp/.
+   Licensed under the Apache License, Version 2.0.
 
-4. x402 Protocol and Go SDK (https://github.com/coinbase/x402, https://github.com/x402-foundation/x402)
-   Specification and Go reference implementation licensed under the Apache License, Version 2.0.
+4. Universal Commerce Protocol (UCP)
+   https://github.com/Universal-Commerce-Protocol/ucp
+   Frozen schemas and specifications under testdata/specs/upstream/ucp/.
+   Licensed under the Apache License, Version 2.0.
 
-5. Model Context Protocol Go SDK (https://github.com/modelcontextprotocol/go-sdk)
-   Licensed under the MIT License.
+5. IETF RFCs and Internet-Drafts (RFC 9421, RFC 9530, RFC 8941, RFC 7517,
+   RFC 8037, RFC 7638, Web Bot Auth drafts)
+   Frozen test-vector copies under testdata/specs/upstream/rfc/ and
+   testdata/specs/upstream/webbotauth/.
+   Copyright (c) IETF Trust and the persons identified as the document authors.
 
-6. IETF RFC 9421 (HTTP Message Signatures) and draft-meunier-web-bot-auth-*
-   IETF Trust Legal Provisions (BSD-3-Clause for code components).
-
-Note on frozen conformance test data (`testdata/specs/upstream/`):
-The `testdata/specs/upstream/` directory contains pinned upstream reference material
-recorded in `testdata/specs/MANIFEST.lock.json` for offline protocol conformance testing.
-Documentation snapshots from Stripe (`upstream/stripe/`) and WooCommerce
-(`upstream/woocommerce-rest-v3/`, `upstream/woocommerce-store-api/`) remain subject to
-their respective owners' terms and are not relicensed under Apache-2.0.
+Note on vendor API documentation:
+Stripe and WooCommerce vendor documentation is not redistributed in this
+repository. Pinned reference URLs live in scripts/specs.vendor.sources and can be
+downloaded locally on demand with `./scripts/fetch_specs.sh --vendor` (gitignored).
