@@ -37,9 +37,9 @@ make build   # produces CGO-free static binary at bin/agentgate
 Prebuilt releases (published via `.github/workflows/release.yml` on tagged `v*` releases):
 
 ```sh
-# Homebrew (once a release tag is published to ronskii2/homebrew-tap):
+# Homebrew:
 brew install ronskii2/tap/agentgate
-# Distroless multi-arch OCI image (once a release tag is published):
+# Distroless multi-arch OCI image:
 docker pull ghcr.io/ronskii2/agentgate:latest
 ```
 

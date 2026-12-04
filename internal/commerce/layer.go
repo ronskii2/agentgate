@@ -195,45 +195,10 @@ func (c *Core) SyncCatalog(ctx context.Context) (int, error) {
 	return n, err
 }
 
-// base returns the public origin last seen on a commerce request, else
-// https://<first domain>.
+// base returns the configured public https origin of the site (never mutated
+// from untrusted incoming request Host headers).
 func (c *Core) base() string {
-	if p := c.seenBase.Load(); p != nil {
-		return *p
-	}
-	return c.BaseURL
-}
-
-// maybeUpdateBase records the observed public origin only when its host matches a
-// configured site domain (or loopback for local test servers) and never downgrades
-// an https base to http on an unauthenticated request.
-func (c *Core) maybeUpdateBase(raw string) {
-	if raw == "" || raw == c.base() {
-		return
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
-		return
-	}
-	h := strings.ToLower(u.Hostname())
-	allowed := false
-	for _, d := range c.domains {
-		if strings.EqualFold(d, h) {
-			allowed = true
-			break
-		}
-	}
-	isLoopback := h == "127.0.0.1" || h == "localhost" || h == "::1"
-	if !allowed && !isLoopback {
-		return
-	}
-	// Never downgrade a configured non-loopback https site to http (e.g. sidecar
-	// missing X-Forwarded-Proto or spoofed request).
-	if u.Scheme == "http" && !isLoopback {
-		return
-	}
-	b := u.Scheme + "://" + strings.ToLower(u.Host)
-	c.seenBase.Store(&b)
+	return strings.TrimRight(c.BaseURL, "/")
 }
 
 // Handle routes commerce requests.
@@ -257,7 +222,6 @@ func (l *Layer) Handle(w http.ResponseWriter, r *http.Request, _ caddyhttp.Handl
 	if !match() {
 		return false, nil
 	}
-	c.maybeUpdateBase(rc.BaseURL)
 	switch {
 	case p == "/.well-known/acp.json":
 		rc.Protocol = "acp"

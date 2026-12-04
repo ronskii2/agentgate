@@ -57,11 +57,17 @@ func (j *jsonldBackend) SyncCatalog(ctx context.Context) ([]Offer, error) {
 		}
 		resp, err := j.fetch(ctx, p)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("json_ld: fetch %s: %w", p, err)
 		}
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		b, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "html") {
+		if readErr != nil {
+			return nil, fmt.Errorf("json_ld: read %s: %w", p, readErr)
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("json_ld: fetch %s: status %d", p, resp.StatusCode)
+		}
+		if !strings.Contains(resp.Header.Get("Content-Type"), "html") {
 			continue
 		}
 		out = append(out, ExtractJSONLD(b, j.base+p, j.currency)...)
@@ -256,17 +262,21 @@ func productOffers(p map[string]any, pageURL, defaultCurrency string) []Offer {
 			continue
 		}
 		gtin := ""
+		gtinFromProduct := false
 		for _, k := range []string{"gtin", "gtin14", "gtin13", "gtin12", "gtin8"} {
 			if gtin = str(of[k]); gtin != "" {
 				break
 			}
 			if gtin = str(p[k]); gtin != "" {
+				gtinFromProduct = true
 				break
 			}
 		}
 		sku := str(of["sku"])
+		skuFromProduct := false
 		if sku == "" {
 			sku = str(p["sku"])
+			skuFromProduct = sku != ""
 		}
 		url := str(of["url"])
 		if url == "" {
@@ -279,8 +289,14 @@ func productOffers(p map[string]any, pageURL, defaultCurrency string) []Offer {
 		switch {
 		case gtin != "":
 			id = "gtin_" + gtin
+			if gtinFromProduct && len(offers) > 1 {
+				id += fmt.Sprintf("_%d", i)
+			}
 		case sku != "":
 			id = "sku_" + sku
+			if skuFromProduct && len(offers) > 1 {
+				id += fmt.Sprintf("_%d", i)
+			}
 		case str(of["@id"]) != "":
 			id = "id_" + str(of["@id"])
 		case str(p["@id"]) != "":
@@ -291,6 +307,9 @@ func productOffers(p map[string]any, pageURL, defaultCurrency string) []Offer {
 		default:
 			sum := sha256.Sum256([]byte(fmt.Sprintf("%s#%d", url, i)))
 			id = "url_" + hex.EncodeToString(sum[:8])
+		}
+		if skuFromProduct && len(offers) > 1 {
+			sku = "" // avoid unique-SKU collisions across variants sharing a parent SKU
 		}
 		id = strings.Trim(nonIDRe.ReplaceAllString(id, "_"), "_")
 		if len(id) > 128 {

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"net/http"
 	"sort"
 	"strings"
 
@@ -141,10 +142,29 @@ func idemBegin(ctx context.Context, db *store.DB, scope, key, endpoint, hash str
 	return nil, token, nil
 }
 
-// idemFinish stores the response (never a 5xx: the key is released instead),
-// guarded by leaseToken so a slow expired request cannot overwrite a newer one.
+// isTransientIdem reports whether a response is retryable / non-terminal and must
+// NOT be cached for 24h under an Idempotency-Key.
+func isTransientIdem(r IdemResponse) bool {
+	if r.Status >= 500 || r.Status == http.StatusConflict || r.Status == http.StatusTooManyRequests {
+		return true
+	}
+	if r.Headers["Retry-After"] != "" {
+		return true
+	}
+	if bytes.Contains(r.Body, []byte(`"complete_in_progress"`)) {
+		return true
+	}
+	if r.Status == http.StatusOK && bytes.Contains(r.Body, []byte(`"code":"conflict"`)) {
+		return true
+	}
+	return false
+}
+
+// idemFinish stores the response (never transient/retryable responses: the key is
+// released instead), guarded by leaseToken so a slow expired request cannot
+// overwrite a newer one.
 func idemFinish(ctx context.Context, db *store.DB, scope, key, leaseToken string, r IdemResponse) {
-	if r.Status >= 500 {
+	if isTransientIdem(r) {
 		idemAbort(ctx, db, scope, key, leaseToken)
 		return
 	}

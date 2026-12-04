@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -40,7 +39,6 @@ type Core struct {
 	// Events enqueues order events (outbox) inside the order transaction.
 	Events EventFunc
 
-	seenBase      atomic.Pointer[string]
 	domains       []string
 	webhookClient *http.Client
 
@@ -136,11 +134,20 @@ func (c *Core) Create(ctx context.Context, a Actor, in SessionInput) (*Session, 
 	if p := c.apply(ctx, s, in); p != nil {
 		return nil, p
 	}
-	if in.Currency != "" && s.Currency != "" && !strings.EqualFold(in.Currency, s.Currency) {
-		return nil, badRequest("invalid", fmt.Sprintf("currency %s is not supported; this store sells in %s", strings.ToUpper(in.Currency), s.Currency), "$.currency")
+	if in.Currency != "" && c.Cfg.Currency != "" && !strings.EqualFold(in.Currency, c.Cfg.Currency) {
+		return nil, badRequest("invalid", fmt.Sprintf("currency %s is not supported; this store sells in %s", strings.ToUpper(in.Currency), strings.ToUpper(c.Cfg.Currency)), "$.currency")
 	}
 	if p := c.refresh(ctx, s); p != nil {
 		return nil, p
+	}
+	if in.Currency != "" && s.Currency != "" && !strings.EqualFold(in.Currency, s.Currency) {
+		// Roll back the session created by refresh() before rejecting the unsupported currency.
+		_ = c.DB.Tx(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
+			_ = releaseReservations(ctx, tx, s.ID, "released")
+			_, err := tx.ExecContext(ctx, `DELETE FROM checkout_sessions WHERE id = ?`, s.ID)
+			return err
+		})
+		return nil, badRequest("invalid", fmt.Sprintf("currency %s is not supported; this store sells in %s", strings.ToUpper(in.Currency), s.Currency), "$.currency")
 	}
 	return s, nil
 }
@@ -531,14 +538,15 @@ func (c *Core) Complete(ctx context.Context, a Actor, id string, pay PaymentInpu
 		s.Buyer = mergeBuyer(s.Buyer, pay.Buyer)
 	}
 	resumeEscalated := s.State == StateEscalated && s.PaymentIntentID != ""
-	if !resumeEscalated {
-		s.State = StateIncomplete
-		if p := c.refresh(ctx, s); p != nil {
-			return nil, p
-		}
-		if s.State != StateReady {
-			return s, nil
-		}
+	if resumeEscalated {
+		return c.runSaga(ctx, s, &pay, false)
+	}
+	s.State = StateIncomplete
+	if p := c.refresh(ctx, s); p != nil {
+		return nil, p
+	}
+	if s.State != StateReady {
+		return s, nil
 	}
 	if c.Backend.Stateless() || pay.Provider == "" || (pay.Provider == "stripe_spt" && c.Stripe == nil) {
 		return c.handoff(ctx, s, pay)

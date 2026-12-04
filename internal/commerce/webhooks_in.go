@@ -76,22 +76,29 @@ func (c *Core) ServeWooWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	minor := MinorUnit(o.Currency)
-	err = c.updateOrderDedup(r.Context(), strconv.FormatInt(o.ID, 10), "woocommerce", deliveryID, func(ord *Order) (string, bool) {
-		return applyUpstream(ord, wooStatus(o.Status), nil, func() (refunds []Tracking) {
-			for _, rf := range o.Refunds {
-				v, err := ParseDecimal(strings.TrimPrefix(rf.Total, "-"), minor)
-				if err == nil && v > 0 {
-					refunds = append(refunds, Tracking{Kind: "refund", AmountMinor: v, Number: "wc_refund_" + strconv.FormatInt(rf.ID, 10)})
-				}
+	refunds := func() (out []Tracking) {
+		for _, rf := range o.Refunds {
+			v, err := ParseDecimal(strings.TrimPrefix(rf.Total, "-"), minor)
+			if err == nil && v > 0 {
+				out = append(out, Tracking{Kind: "refund", AmountMinor: v, Number: "wc_refund_" + strconv.FormatInt(rf.ID, 10)})
 			}
-			return
-		}())
+		}
+		return
+	}()
+	status := wooStatus(o.Status)
+	upstreamID := strconv.FormatInt(o.ID, 10)
+	err = c.updateOrderDedup(r.Context(), upstreamID, "woocommerce", deliveryID, func(ord *Order) (string, bool) {
+		return applyUpstream(ord, status, nil, refunds)
 	})
 	if errors.Is(err, errOrderPending) {
 		// WooCommerce does not retry 5xx webhooks and disables a webhook after 5
-		// consecutive failures. Acknowledge with 202 so the webhook stays active;
-		// the checkout saga will record the initial order state on finalization.
-		c.Log.Info("commerce: WooCommerce webhook arrived while session is still processing; acknowledging 202", zap.Int64("order", o.ID))
+		// consecutive failures. Stash the update in kv so finish() applies it
+		// atomically once the order row is created, and acknowledge with 202.
+		pw := pendingWooWebhook{DeliveryID: deliveryID, Status: status, Refunds: refunds}
+		if b, merr := json.Marshal(pw); merr == nil {
+			_ = c.DB.SetKV(r.Context(), pendingWooKey(upstreamID), string(b))
+		}
+		c.Log.Info("commerce: WooCommerce webhook arrived while session is still processing; buffered and acknowledging 202", zap.Int64("order", o.ID))
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
@@ -102,6 +109,14 @@ func (c *Core) ServeWooWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusOK)
 }
+
+type pendingWooWebhook struct {
+	DeliveryID string     `json:"delivery_id,omitempty"`
+	Status     string     `json:"status,omitempty"`
+	Refunds    []Tracking `json:"refunds,omitempty"`
+}
+
+func pendingWooKey(upstreamOrderID string) string { return "pending_woo:" + upstreamOrderID }
 
 func wooStatus(s string) string {
 	switch s {

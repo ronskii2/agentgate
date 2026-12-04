@@ -201,8 +201,14 @@ func (c *Stripe) GetPaymentIntent(ctx context.Context, id string) (*PaymentInten
 
 // Capture captures a held PaymentIntent.
 func (c *Stripe) Capture(ctx context.Context, id string) (*PaymentIntent, error) {
+	return c.CaptureWithKey(ctx, id, "agw_cap_"+id)
+}
+
+// CaptureWithKey captures a held PaymentIntent using an explicit idempotency key
+// so retries after a cached Stripe error are not stuck for 24h.
+func (c *Stripe) CaptureWithKey(ctx context.Context, id, idemKey string) (*PaymentIntent, error) {
 	var pi PaymentIntent
-	err := c.call(ctx, http.MethodPost, "/v1/payment_intents/"+url.PathEscape(id)+"/capture", url.Values{}, "agw_cap_"+id, &pi)
+	err := c.call(ctx, http.MethodPost, "/v1/payment_intents/"+url.PathEscape(id)+"/capture", url.Values{}, idemKey, &pi)
 	return &pi, err
 }
 
@@ -216,10 +222,16 @@ func (c *Stripe) Cancel(ctx context.Context, id string) (*PaymentIntent, error) 
 
 // Refund refunds a PaymentIntent in full.
 func (c *Stripe) Refund(ctx context.Context, id, reason string) error {
+	return c.RefundWithKey(ctx, id, reason, "agw_re_"+id)
+}
+
+// RefundWithKey refunds a PaymentIntent in full using an explicit idempotency key
+// so retries after a cached Stripe error are not stuck for 24h.
+func (c *Stripe) RefundWithKey(ctx context.Context, id, reason, idemKey string) error {
 	var out map[string]any
 	f := url.Values{"payment_intent": {id}}
 	if reason != "" {
 		f.Set("reason", reason)
 	}
-	return c.call(ctx, http.MethodPost, "/v1/refunds", f, "agw_re_"+id, &out)
+	return c.call(ctx, http.MethodPost, "/v1/refunds", f, idemKey, &out)
 }

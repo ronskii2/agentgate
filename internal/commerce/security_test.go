@@ -527,3 +527,73 @@ func TestUltraReviewFixesFailedFulfillmentsAndSameOrigin(t *testing.T) {
 		t.Fatalf("expected both mark_paid_failed (canceled session) and missing x402 refund_ledger to stay open, got open=%d", open)
 	}
 }
+
+func TestUltraReview2CommerceFixes(t *testing.T) {
+	// 1. Multi-offer JSON-LD product with parent-level SKU produces distinct offer_ids.
+	htmlDoc := []byte(`<html><head><script type="application/ld+json">{
+		"@type":"Product","name":"Tee","sku":"TEE-1",
+		"offers":[
+			{"@type":"Offer","price":"19.00","priceCurrency":"USD","availability":"https://schema.org/InStock"},
+			{"@type":"Offer","price":"21.00","priceCurrency":"USD","availability":"https://schema.org/InStock"}
+		]
+	}</script></head></html>`)
+	offers := ExtractJSONLD(htmlDoc, "https://shop.example.test/tee", "USD")
+	if len(offers) != 2 || offers[0].OfferID == offers[1].OfferID {
+		t.Fatalf("expected 2 distinct offers, got %+v", offers)
+	}
+
+	// 2. Transient idempotency responses are never cached.
+	for _, r := range []IdemResponse{
+		{Status: 409, Body: []byte(`{"code":"conflict"}`)},
+		{Status: 429, Body: []byte(`{"code":"rate_limited"}`)},
+		{Status: 200, Headers: map[string]string{"Retry-After": "5"}, Body: []byte(`{}`)},
+		{Status: 200, Body: []byte(`{"status":"complete_in_progress"}`)},
+		{Status: 200, Body: []byte(`{"messages":[{"code":"conflict"}]}`)},
+	} {
+		if !isTransientIdem(r) {
+			t.Errorf("expected transient response to be skipped from idempotency cache: %+v", r)
+		}
+	}
+
+	// 3. Currency mismatch in Create() is rejected and rolled back.
+	c := newTestCommerceCore(t, []Offer{
+		{OfferID: "p1", Title: "Book", PriceMinor: 1000, Currency: "USD", Availability: "in_stock", SourceURL: "https://shop.example.test/p1"},
+	}, nil)
+	ctx := context.Background()
+	actor := Actor{Protocol: ProtoACP, ID: "actor1"}
+	if _, p := c.Create(ctx, actor, SessionInput{
+		Lines: []LineInput{{OfferID: "p1", Quantity: 1}}, LinesSet: true, Currency: "EUR",
+	}); p == nil || p.Status != 400 {
+		t.Fatalf("expected 400 for EUR on USD store, got %v", p)
+	}
+	var sessCount int
+	_ = c.DB.QueryRowContext(ctx, `SELECT count(*) FROM checkout_sessions`).Scan(&sessCount)
+	if sessCount != 0 {
+		t.Fatalf("failed currency Create left %d rows behind", sessCount)
+	}
+
+	// 4. recordFailure deduplicates unresolved incidents for the same (session, stage).
+	s := &Session{ID: "cs_dedup", UpstreamOrderID: "101", PaymentIntentID: "pi_1"}
+	_ = recordFailure(ctx, c.DB, s, "auto_refund_failed", "err1", map[string]string{"a": "1"})
+	_ = recordFailure(ctx, c.DB, s, "auto_refund_failed", "err2", map[string]string{"a": "2"})
+	var ffCount int
+	var lastErr string
+	if err := c.DB.QueryRowContext(ctx, `SELECT count(*), max(last_error) FROM failed_fulfillments WHERE checkout_session_id='cs_dedup'`).Scan(&ffCount, &lastErr); err != nil {
+		t.Fatal(err)
+	}
+	if ffCount != 1 || lastErr != "err2" {
+		t.Fatalf("recordFailure dedup failed: count=%d lastErr=%q", ffCount, lastErr)
+	}
+
+	// 5. Buffered WooCommerce webhook in kv is applied inside finish().
+	s2 := &Session{ID: "cs_woo_buf", Protocol: ProtoACP, ActorHash: "h", State: StateProcessing, SagaStep: StepMarkPaid,
+		Currency: "USD", UpstreamOrderID: "777", ExpiresAt: store.Now() + 600, Totals: Totals{Total: 1000}}
+	if err := saveSession(ctx, c.DB, s2); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.DB.SetKV(ctx, pendingWooKey("777"), `{"delivery_id":"del_777","status":"shipped"}`)
+	fin, p := c.finish(ctx, s2)
+	if p != nil || fin == nil || fin.Order == nil || fin.Order.Status != OrderShipped {
+		t.Fatalf("expected buffered WooCommerce shipped status applied in finish(), got order=%+v p=%v", fin, p)
+	}
+}

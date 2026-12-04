@@ -78,4 +78,4 @@ release:
   github:
     owner: ronskii2
     name: agentgate
-  draft: true
+  draft: false

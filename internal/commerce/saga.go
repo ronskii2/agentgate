@@ -3,6 +3,7 @@ package commerce
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -40,11 +41,15 @@ func (c *Core) runSaga(ctx context.Context, s *Session, pay *PaymentInput, resum
 	ob := c.Backend.Orders()
 	if !resume {
 		s.State = StateProcessing
-		s.PaymentProvider = pay.Provider
+		if pay != nil && pay.Provider != "" {
+			s.PaymentProvider = pay.Provider
+		}
 		s.Messages = nil
 		if s.PaymentIntentID == "" { // a new attempt (not a 3DS resumption)
 			s.PaymentAttempt++
-			s.SPTToken = pay.SPTToken
+			if pay != nil {
+				s.SPTToken = pay.SPTToken
+			}
 			s.SagaStep = StepCreateOrder
 		}
 		if err := c.persist(ctx, s); err != nil {
@@ -137,7 +142,21 @@ func (c *Core) stall(ctx context.Context, s *Session, what string, err error) (*
 			return c.backToReady(ctx, s, Message{Type: MsgError, Code: "invalid", Content: "The store rejected the order: " + err.Error(), Severity: SevRecoverable})
 		}
 	}
-	_ = c.persist(ctx, s)
+	if s.Meta.Extra == nil {
+		s.Meta.Extra = map[string]string{}
+	}
+	retries, _ := strconv.Atoi(s.Meta.Extra["saga_retries"])
+	retries++
+	s.Meta.Extra["saga_retries"] = strconv.Itoa(retries)
+	backoff := int64(sagaLease)
+	if retries > 1 {
+		backoff = int64(sagaLease) << min(retries-1, 5)
+		if backoff > 3600 {
+			backoff = 3600
+		}
+	}
+	s.LeaseExpiresAt = store.Now() + backoff
+	_ = saveSession(context.WithoutCancel(ctx), c.DB, s)
 	return s, nil
 }
 
@@ -264,7 +283,7 @@ func (c *Core) chargeStripe(ctx context.Context, s *Session, resume bool) (*Sess
 		if err := c.step(ctx, s, StepCapture); err != nil {
 			return nil, internalError("session store unavailable")
 		}
-		cp, err := c.Stripe.Capture(cctx, pi.ID)
+		cp, err := c.Stripe.CaptureWithKey(cctx, pi.ID, fmt.Sprintf("agw_cap_%s_%d", pi.ID, s.Version))
 		if err != nil || cp.Status != "succeeded" {
 			var se *StripeError
 			if err != nil && !(errorsAs(err, &se) && se.Status < 500) {
@@ -314,7 +333,7 @@ func (c *Core) chargeX402(ctx context.Context, s *Session, pay *PaymentInput, re
 		var state string
 		var txHash sql.NullString
 		err := c.DB.QueryRowContext(ctx, `SELECT id, state, tx_hash FROM payment_receipts
-			WHERE route_target = ? AND state IN ('settled', 'settlement_pending') ORDER BY id DESC LIMIT 1`,
+			WHERE route_target = ? AND state IN ('settled', 'settlement_pending', 'settling') ORDER BY id DESC LIMIT 1`,
 			"mcp:commerce:"+s.ID).Scan(&receiptID, &state, &txHash)
 		if err == nil {
 			if state == "settled" {
@@ -330,7 +349,11 @@ func (c *Core) chargeX402(ctx context.Context, s *Session, pay *PaymentInput, re
 				}
 				return c.markPaid(ctx, s)
 			}
-			// Still settlement_pending: wait if payload still being reconciled, else cancel.
+			// Still settling or settlement_pending: wait for pay402's lease reaper
+			// and reconciler to confirm instead of canceling a potentially paid order.
+			if state == "settling" {
+				return c.stall(ctx, s, "x402 settlement in progress", fmt.Errorf("receipt %d settling", receiptID))
+			}
 			var payloadCount int
 			_ = c.DB.QueryRowContext(ctx, `SELECT count(*) FROM receipt_payloads WHERE receipt_id = ?`, receiptID).Scan(&payloadCount)
 			if payloadCount > 0 {
@@ -412,6 +435,13 @@ func (c *Core) markPaid(ctx context.Context, s *Session) (*Session, *Problem) {
 		if gone {
 			return c.refundDeleted(ctx, s)
 		}
+		// Record a deduplicated operator incident if MarkPaid gets a permanent 4xx
+		// (non-404/410/408/429) so it surfaces in metrics and backs off cleanly.
+		var whe *webhookError
+		if (errorsAs(err, &we) && we.Status >= 400 && we.Status < 500 && we.Status != http.StatusRequestTimeout && we.Status != http.StatusTooManyRequests) ||
+			(errorsAs(err, &whe) && whe.Status >= 400 && whe.Status < 500 && whe.Status != http.StatusRequestTimeout && whe.Status != http.StatusTooManyRequests) {
+			_ = recordFailure(ctx, c.DB, s, "mark_paid_failed", err.Error(), map[string]string{"order": s.UpstreamOrderID, "payment_intent": s.PaymentIntentID})
+		}
 		return c.stall(ctx, s, "mark order paid", err)
 	}
 	return c.finish(ctx, s)
@@ -442,7 +472,7 @@ func (c *Core) refundDeleted(ctx context.Context, s *Session) (*Session, *Proble
 				cancel3()
 				if gerr2 == nil && pi2 != nil && pi2.Status == "succeeded" && !pi2.IsRefunded() {
 					rctx, rcancel := context.WithTimeout(ctx, callTimeout)
-					compErr = c.Stripe.Refund(rctx, s.PaymentIntentID, "requested_by_customer")
+					compErr = c.Stripe.RefundWithKey(rctx, s.PaymentIntentID, "requested_by_customer", fmt.Sprintf("agw_re_%s_%d", s.PaymentIntentID, s.Version))
 					rcancel()
 				} else if gerr2 != nil || pi2 == nil || pi2.Status != "canceled" {
 					compErr = cerr
@@ -450,7 +480,7 @@ func (c *Core) refundDeleted(ctx context.Context, s *Session) (*Session, *Proble
 			}
 		default:
 			rctx, rcancel := context.WithTimeout(ctx, callTimeout)
-			compErr = c.Stripe.Refund(rctx, s.PaymentIntentID, "requested_by_customer")
+			compErr = c.Stripe.RefundWithKey(rctx, s.PaymentIntentID, "requested_by_customer", fmt.Sprintf("agw_re_%s_%d", s.PaymentIntentID, s.Version))
 			rcancel()
 		}
 		if compErr != nil {
@@ -529,8 +559,36 @@ func (c *Core) finish(ctx context.Context, s *Session) (*Session, *Problem) {
 		if err := saveSession(ctx, tx, &next); err != nil {
 			return err
 		}
+		// Apply any WooCommerce webhook that arrived while this session was still
+		// in processing (stashed in kv so WooCommerce never received a 503).
+		var followEvent string
+		var followChanged bool
+		if s.UpstreamOrderID != "" {
+			var raw string
+			key := pendingWooKey(s.UpstreamOrderID)
+			if err := tx.QueryRowContext(ctx, `SELECT v FROM kv WHERE k = ?`, key).Scan(&raw); err == nil && raw != "" {
+				var pw pendingWooWebhook
+				if json.Unmarshal([]byte(raw), &pw) == nil {
+					followEvent, followChanged = applyUpstream(o, pw.Status, nil, pw.Refunds)
+					if followChanged {
+						if err := saveOrder(ctx, tx, o); err != nil {
+							return err
+						}
+					}
+					if pw.DeliveryID != "" {
+						_, _ = tx.ExecContext(ctx, `INSERT OR IGNORE INTO inbound_webhooks (source, delivery_id, received_at) VALUES ('woocommerce', ?, ?)`, pw.DeliveryID, now)
+					}
+				}
+				_, _ = tx.ExecContext(ctx, `DELETE FROM kv WHERE k = ?`, key)
+			}
+		}
 		if c.Events != nil {
-			return c.Events(ctx, tx, &next, o, "order.created")
+			if err := c.Events(ctx, tx, &next, o, "order.created"); err != nil {
+				return err
+			}
+			if followChanged && followEvent != "" {
+				return c.Events(ctx, tx, &next, o, followEvent)
+			}
 		}
 		return nil
 	})
@@ -680,18 +738,22 @@ func (c *Core) RetryFailedFulfillments(ctx context.Context) error {
 		case "auto_refund_failed":
 			if c.Stripe != nil && strings.HasPrefix(it.piID, "pi_") {
 				cctx, cancel := context.WithTimeout(ctx, callTimeout)
-				rerr := c.Stripe.Refund(cctx, it.piID, "requested_by_customer")
-				cancel()
-				if rerr == nil {
+				if pi, gerr := c.Stripe.GetPaymentIntent(cctx, it.piID); gerr == nil && pi != nil && (pi.Status == "canceled" || pi.IsRefunded()) {
 					resolved = true
 				} else {
-					var se *StripeError
-					if errorsAs(rerr, &se) && se.Obj.Code == "charge_already_refunded" {
+					rerr := c.Stripe.RefundWithKey(cctx, it.piID, "requested_by_customer", fmt.Sprintf("agw_re_%s_f%d", it.piID, it.retries))
+					if rerr == nil {
 						resolved = true
 					} else {
-						lastErr = rerr.Error()
+						var se *StripeError
+						if errorsAs(rerr, &se) && se.Obj.Code == "charge_already_refunded" {
+							resolved = true
+						} else {
+							lastErr = rerr.Error()
+						}
 					}
 				}
+				cancel()
 			} else if strings.HasPrefix(it.piID, "x402:") {
 				// Only mark resolved once a matching refund_ledger row actually exists.
 				txRef := strings.TrimPrefix(it.piID, "x402:")

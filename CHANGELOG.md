@@ -2,7 +2,10 @@
 
 All notable changes to AgentGate are documented in this file.
 
-## [Unreleased]
+## [1.0.0] - 2026-12-04
+
+### Added
+- Full v1.0 implementation on Caddy v2: content layer (`/llms.txt`, `/llms-full.txt`, `.md` mirrors, `Accept: text/markdown`, offline `o200k_base` token estimates), MCP Streamable HTTP server with OpenAPI 3.0/3.1 tool publishing, non-custodial x402 v2/v1 payment gateway, ACP (`2026-04-17`) and UCP (`2026-08-25`) commerce layers with Order-First saga, Stripe SPT, WooCommerce/digital/JSON-LD/webhook drivers, sidecar snippet generators (Nginx/Apache/LiteSpeed), Web Bot Auth (RFC 9421), and operator CLI (`init`, `validate`, `audit`, `sync`, `refunds`, `top`).
 
 ### Security
 - **x402 path canonicalization, HTTP method enforcement & mirror protection:** Canonicalize request paths (`//`, `.`, `..`, `%2f`, trailing slashes) in `pay402.Engine.MatchHTTP`, reject unmatched HTTP methods on paid paths with `405 Method Not Allowed` (`Allow` header) instead of passing them through to the origin, throttle malformed/rejected `PAYMENT-SIGNATURE` attempts via the per-subnet abort limiter, check both `/path` and `/path/` for `.md` mirrors, evaluate live `access_policy` in `llms*.txt`, `get_doc`, and `search_docs`, enforce defense-in-depth `access_policy` checks in `writeMD`, and disable public caching on paid `.md` mirrors.

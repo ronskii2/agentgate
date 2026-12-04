@@ -359,10 +359,22 @@ func saveOrder(ctx context.Context, q execer, o *Order) error {
 	return err
 }
 
-// recordFailure inserts a failed_fulfillments incident (SPEC §4 table 10).
+// recordFailure inserts or updates an unresolved failed_fulfillments incident
+// (SPEC §4 table 10), deduplicating by (checkout_session_id, stage, resolved=0)
+// so reconciler retries never flood the alert queue with duplicate rows.
 func recordFailure(ctx context.Context, q execer, s *Session, stage, lastErr string, payload any) error {
 	now := store.Now()
-	_, err := q.ExecContext(ctx, `INSERT INTO failed_fulfillments (checkout_session_id, upstream_order_id, payment_intent_id, stage,
+	res, err := q.ExecContext(ctx, `UPDATE failed_fulfillments
+		SET last_error = ?, payload_json = ?, upstream_order_id = coalesce(?, upstream_order_id),
+			payment_intent_id = CASE WHEN ? != '' THEN ? ELSE payment_intent_id END
+		WHERE checkout_session_id = ? AND stage = ? AND resolved = 0`,
+		lastErr, mustJSON(payload), nullable(s.UpstreamOrderID), s.PaymentIntentID, s.PaymentIntentID, s.ID, stage)
+	if err == nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			return nil
+		}
+	}
+	_, err = q.ExecContext(ctx, `INSERT INTO failed_fulfillments (checkout_session_id, upstream_order_id, payment_intent_id, stage,
 		payload_json, next_retry_at, last_error, created_at) VALUES (?,?,?,?,?,?,?,?)`, s.ID, nullable(s.UpstreamOrderID),
 		s.PaymentIntentID, stage, mustJSON(payload), now+300, lastErr, now)
 	return err
