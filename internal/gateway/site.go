@@ -1,0 +1,205 @@
+package gateway
+
+import (
+	"context"
+	"net"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/caddyserver/caddy/v2"
+	"go.uber.org/zap"
+
+	"github.com/ronskii2/agentgate/internal/access"
+	"github.com/ronskii2/agentgate/internal/adapter"
+	"github.com/ronskii2/agentgate/internal/config"
+	"github.com/ronskii2/agentgate/internal/content"
+	"github.com/ronskii2/agentgate/internal/store"
+	"github.com/ronskii2/agentgate/internal/telemetry"
+	"github.com/ronskii2/agentgate/internal/upstream"
+)
+
+// Site is the runtime state of one configured site.
+type Site struct {
+	ID     string
+	Cfg    *config.Site
+	Global *config.Global
+	DB     *store.DB
+	Log    *zap.Logger
+
+	Upstream    *upstream.Client
+	BypassToken string
+	Content     *content.Service
+	Syncer      *content.Syncer
+	Ident       *access.Identifier
+	Telemetry   *telemetry.Recorder
+	Layers      []Layer
+
+	syncMu sync.Mutex
+}
+
+// Layer is an optional protocol layer (x402, MCP, ACP, UCP) plugged into a site.
+type Layer interface {
+	// Name identifies the layer in logs.
+	Name() string
+	// Start launches the layer's background workers; they must stop when ctx ends.
+	Start(ctx context.Context, wg *sync.WaitGroup)
+	// Close releases resources.
+	Close()
+}
+
+// LayerFactory builds a layer for a site; registered by protocol packages.
+type LayerFactory func(ctx caddy.Context, s *Site) (Layer, error)
+
+var layerFactories []LayerFactory
+
+// RegisterLayer registers a layer factory. Called from init functions.
+func RegisterLayer(f LayerFactory) { layerFactories = append(layerFactories, f) }
+
+func newSite(ctx caddy.Context, log *zap.Logger, g *config.Global, sc *config.Site, mgr *store.Manager) (*Site, error) {
+	db, err := mgr.Get(context.Background(), sc.ID)
+	if err != nil {
+		return nil, err
+	}
+	s := &Site{ID: sc.ID, Cfg: sc, Global: g, DB: db, Log: log}
+	if g.Mode == config.ModeSidecar {
+		s.BypassToken = upstream.ReadBypassToken(g.InternalBypassTokenFile)
+	}
+	base := sc.Upstream
+	if sc.UpstreamFastCGI != "" {
+		_, port, _ := net.SplitHostPort(adapter.DefaultInternalListen)
+		base = "http://127.0.0.1:" + port
+	}
+	host := ""
+	if len(sc.Domains) > 0 {
+		host = sc.Domains[0]
+	}
+	s.Upstream, err = upstream.New(base, host, s.BypassToken, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	s.Content = content.NewService(db, sc.Content.MaxFullBytes, sc.Content.Title, sc.Content.Description)
+	s.Syncer = &content.Syncer{
+		DB: db, Upstream: s.Upstream, Domains: sc.Domains, SitemapURL: sc.Content.SitemapURL,
+		MaxPages: sc.Content.MaxPages, Policy: s.pathPolicy, Log: log,
+	}
+	s.Ident = access.NewIdentifier(access.Options{
+		VerifySearchRDNS: sc.Identity.VerifySearchRDNS,
+		PreviewPerMinute: sc.Identity.PreviewBotRate,
+	})
+	s.Telemetry = telemetry.NewRecorder(db, log)
+	for _, f := range layerFactories {
+		l, err := f(ctx, s)
+		if err != nil {
+			return nil, err
+		}
+		if l != nil {
+			s.Layers = append(s.Layers, l)
+		}
+	}
+	return s, nil
+}
+
+// pathPolicy classifies a page path for the content index.
+func (s *Site) pathPolicy(p string) string {
+	for _, pat := range s.Cfg.Content.ExcludePaths {
+		if GlobMatch(pat, p) {
+			return "excluded"
+		}
+	}
+	if s.Cfg.X402.Enabled {
+		for _, r := range s.Cfg.X402.Rules {
+			if r.MatchPath != "" && GlobMatch(r.MatchPath, p) {
+				return "x402"
+			}
+		}
+	}
+	return "public"
+}
+
+// GlobMatch matches a path against a pattern where "*" matches any sequence of
+// characters, including "/". A pattern without "*" must match exactly.
+func GlobMatch(pattern, p string) bool {
+	if !strings.Contains(pattern, "*") {
+		return pattern == p
+	}
+	parts := strings.Split(pattern, "*")
+	if !strings.HasPrefix(p, parts[0]) {
+		return false
+	}
+	p = p[len(parts[0]):]
+	for i := 1; i < len(parts); i++ {
+		part := parts[i]
+		if i == len(parts)-1 {
+			return strings.HasSuffix(p, part)
+		}
+		idx := strings.Index(p, part)
+		if idx < 0 {
+			return false
+		}
+		p = p[idx+len(part):]
+	}
+	return true
+}
+
+// SyncContent runs one content sync and reloads the serving index.
+func (s *Site) SyncContent(ctx context.Context) (content.SyncResult, error) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	res, err := s.Syncer.Run(ctx)
+	s.Content.Reload(ctx)
+	return res, err
+}
+
+func (s *Site) startWorkers(ctx context.Context, wg *sync.WaitGroup) {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		s.Telemetry.Run(ctx, s.Cfg.Telemetry.RetentionDays)
+	}()
+	if s.Cfg.Content.Enabled {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			every(ctx, s.Cfg.Content.DocsSyncInterval.D(), 5*time.Second, func() {
+				res, err := s.SyncContent(ctx)
+				if err != nil && ctx.Err() == nil {
+					s.Log.Warn("content sync failed", zap.Error(err))
+					return
+				}
+				s.Log.Info("content sync done", zap.Int("seen", res.Seen), zap.Int("updated", res.Updated),
+					zap.Int("unchanged", res.Unchanged), zap.Int("removed", res.Removed), zap.Int("csr_shells", res.CSR), zap.Int("errors", res.Errors))
+			})
+		}()
+	}
+	for _, l := range s.Layers {
+		l.Start(ctx, wg)
+	}
+}
+
+func (s *Site) close() {
+	for _, l := range s.Layers {
+		l.Close()
+	}
+	s.Telemetry.Flush()
+}
+
+// every runs fn after initialDelay and then every interval until ctx ends.
+func every(ctx context.Context, interval, initialDelay time.Duration, fn func()) {
+	t := time.NewTimer(initialDelay)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			fn()
+			t.Reset(interval)
+		}
+	}
+}
+
+// Every is exported for protocol layers.
+func Every(ctx context.Context, interval, initialDelay time.Duration, fn func()) {
+	every(ctx, interval, initialDelay, fn)
+}

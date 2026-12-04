@@ -1,0 +1,94 @@
+global:
+  mode: "front_proxy"               # "front_proxy" | "sidecar"
+  sidecar_listen: "127.0.0.1:8787"
+  data_dir: "/var/lib/agentgate"
+  admin_socket: "unix//run/agentgate.sock"
+  metrics_listen: "127.0.0.1:9187"
+  trusted_proxies:
+    - "127.0.0.1/32"
+
+sites:
+  - id: "store_main"
+    domains: ["shop.example.test"]
+    # In front_proxy mode either an HTTP upstream or direct php_fastcgi is supported:
+    upstream: "http://127.0.0.1:8089"
+    # upstream_fastcgi: "unix//run/php/php8.3-fpm.sock"
+    # document_root: "/var/www/html"
+
+    identity:
+      verify_web_bot_auth: true
+      verify_search_rdns: true
+      ucp_signing_key_file: "/var/lib/agentgate/keys/store_es256.pem"
+      trusted_key_directories: []   # explicit list of trusted HTTPS key directories
+
+    content:
+      enabled: true
+      sitemap_url: "/sitemap.xml"
+      docs_sync_interval: "30m"
+      max_full_bytes: 2097152
+      exclude_paths: ["/wp-admin/*", "/cart/*", "/checkout/*", "/my-account/*"]
+
+    mcp:
+      enabled: true
+      path: "/mcp"
+      openapi_spec: "./openapi.json"
+      static_auth_header: "Authorization"
+      static_auth_env: "INTERNAL_UPSTREAM_API_KEY"
+      allow_write_ops: []
+      allow_destructive_ops: []
+
+    commerce:
+      enabled: true
+      protocols: ["ucp", "acp", "mcp"]
+      catalog_sync_interval: "5m"
+      pii_retention_hours: 24
+      max_open_sessions_per_actor: 5
+      merchant:
+        legal_name: "Example Goods LLC"
+        display_name: "Example Goods"
+        support_email: "support@shop.example.test"
+        terms_url: "https://shop.example.test/terms"
+        privacy_url: "https://shop.example.test/privacy"
+        return_policy_url: "https://shop.example.test/returns"
+        return_window_days: 30
+        shipping_countries: ["US", "JP", "DE"]
+      driver: "woocommerce"         # "json_ld" | "woocommerce" | "webhook" | "digital"
+      woocommerce:
+        base_url: "http://127.0.0.1:8089"
+        consumer_key_env: "WC_CONSUMER_KEY"
+        consumer_secret_env: "WC_CONSUMER_SECRET"
+        webhook_secret_env: "WC_WEBHOOK_SECRET"
+      acp:
+        allowed_keys_env: "ACP_PLATFORM_BEARER_KEYS"
+        feed_export_path: "/_agentgate/feeds/acp.ndjson.gz"
+        feed_read_token_env: "ACP_FEED_TOKEN"
+      stripe:
+        enabled: true
+        restricted_key_env: "STRIPE_RESTRICTED_KEY" # strictly rk_live_... or rk_test_...
+        api_version_header: "2026-03-31.basil"      # to be confirmed from the Phase 0 files
+
+    x402:
+      enabled: true
+      dry_run: false
+      preset: "base-sepolia-usdc"   # "base-mainnet-usdc" | "base-sepolia-usdc" | "custom"
+      pay_to: "YOUR_EVM_WALLET_ADDRESS_REQUIRED" # validate refuses to start until this is replaced!
+      max_inflight_per_payer: 1
+      max_buffered_response_bytes: 4194304
+      voucher_ttl_hours: 168        # 7 days before moving to refund_due
+      facilitator:
+        driver: "x402_testnet"      # "x402_testnet" | "cdp" | "http_facilitator"
+        url: "https://x402.org/facilitator"
+      rules:
+        - id: "market_report"
+          match_path: "/api/v1/market-report"
+          methods: ["GET"]
+          amount_atomic: "50000"
+          settlement_mode: "verify_then_settle"
+        - id: "heavy_simulation"
+          match_mcp_tool: "run_simulation"
+          amount_atomic: "250000"
+          settlement_mode: "settle_first"
+
+    telemetry:
+      retention_days: 30
+      webhook_otlp_url: ""
