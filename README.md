@@ -1,14 +1,33 @@
 # AgentGate
 
-AgentGate is an open-source gateway for the agentic web. It is a
-[Caddy v2](https://caddyserver.com) distribution that sits in front of an existing
+[![CI](https://github.com/ronskii2/agentgate/actions/workflows/ci.yml/badge.svg)](https://github.com/ronskii2/agentgate/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ronskii2/agentgate)](https://github.com/ronskii2/agentgate/releases/latest)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Go](https://img.shields.io/badge/go-1.26%2B-00ADD8.svg)](go.mod)
+
+AgentGate is an open-source gateway for the agentic web. It is a single static
+[Caddy v2](https://caddyserver.com) binary that sits in front of an existing
 website, store or REST API — or next to an existing Nginx, Apache or LiteSpeed in
-`sidecar` mode — and exposes five standard agent-facing interfaces without changes to
-the origin backend:
+`sidecar` mode — and exposes five standard agent-facing interfaces with **zero changes
+to your origin backend** and **zero LLM calls**:
+
+```text
+  AI Agents (Claude, ChatGPT, Codex, x402 & UCP clients)
+                         │
+                         ▼
+  ┌──────────────────────────────────────────────────────┐
+  │                  AgentGate (Caddy v2)                │
+  │  /llms.txt · *.md · /mcp · x402 · /acp/* · /ucp/*    │
+  └──────────────────────────┬───────────────────────────┘
+                             │  front_proxy (HTTP / php_fastcgi)
+                             │  or sidecar (Nginx / Apache / LiteSpeed)
+                             ▼
+     Your existing website, WooCommerce store, or REST API
+```
 
 1. **Content** — `/llms.txt`, `/llms-full.txt`, per-section `/llms-{section}.txt`,
    `.md` mirrors of indexed pages and safe `Accept: text/markdown` negotiation, with
-   token estimates.
+   offline token estimates.
 2. **Tools** — an MCP server (Streamable HTTP, official Go SDK) with site and catalog
    search and tools generated from OpenAPI 3.0/3.1.
 3. **Payments** — a non-custodial [x402](https://www.x402.org) paywall (v2, v1
@@ -26,21 +45,27 @@ journaled so a crash never loses money or orders.
 
 ## Install
 
-Build from source (Go 1.26.10+):
+**Homebrew (macOS / Linux):**
+
+```sh
+brew install ronskii2/tap/agentgate
+```
+
+**Docker (distroless multi-arch OCI image):**
+
+```sh
+docker pull ghcr.io/ronskii2/agentgate:latest
+```
+
+**Prebuilt binaries:** download `linux`/`darwin` (`amd64`/`arm64`) static archives and
+`checksums.txt` from [GitHub Releases](https://github.com/ronskii2/agentgate/releases/latest).
+
+**Build from source (Go 1.26.10+):**
 
 ```sh
 git clone https://github.com/ronskii2/agentgate.git
 cd agentgate
 make build   # produces CGO-free static binary at bin/agentgate
-```
-
-Prebuilt releases (published via `.github/workflows/release.yml` on tagged `v*` releases):
-
-```sh
-# Homebrew:
-brew install ronskii2/tap/agentgate
-# Distroless multi-arch OCI image:
-docker pull ghcr.io/ronskii2/agentgate:latest
 ```
 
 ## Check your site in 5 seconds
