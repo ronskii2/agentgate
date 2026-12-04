@@ -36,20 +36,20 @@ Legend: `[ ]` not started · `[~]` in progress · `[x]` done with evidence · `[
 
 | ID | Requirement | Evidence |
 | --- | --- | --- |
-| [ ] P0.1 | `scripts/fetch_specs.sh` downloads all sources into `testdata/specs/upstream/` | |
-| [ ] P0.2 | `testdata/specs/MANIFEST.lock.json`: exact source URL, commit/tag, date, `sha256` per file | |
-| [ ] P0.3 | Script verifies `sha256` against the manifest (re-run is reproducible) | |
-| [ ] P0.4 | x402 v2: `specs/x402-specification-v2.md` from `coinbase/x402` | |
-| [ ] P0.5 | x402 MCP transport: `specs/transports-v2/mcp.md`; payment-required signal format fixed from the reference package | |
-| [ ] P0.6 | x402 v1 spec (needed for v1 compatibility, SPEC header) | |
-| [ ] P0.7 | ACP `2026-04-17`: spec + OpenAPI/JSON schemas, product feed schema, MCP binding | |
-| [ ] P0.8 | Stripe `shared_payment_granted_token` docs: exact API version header and `capture_method` behavior | |
-| [ ] P0.9 | UCP `2026-08-25`: spec + JSON schemas, `/.well-known/ucp`, `ES256` key placement, `3DS2` escalation | |
-| [ ] P0.10 | IETF Web Bot Auth drafts (`draft-meunier-web-bot-auth-architecture` + related) | |
-| [ ] P0.11 | RFC 9421 text and its test vectors | |
-| [ ] P0.12 | `testdata/specs/SPEC_LOCK_NOTES.md`: every emitter cross-checked against sources; every difference vs SPEC.md recorded (upstream wins) | |
-| [ ] P0.13 | Confirm Stripe API version for `stripe.api_version_header` (SPEC §6 placeholder `2026-03-31.basil`) | |
-| [ ] P0.14 | Confirm USDC preset parameters (address, EIP-712 name/version, decimals) against primary sources | |
+| [x] P0.1 | `scripts/fetch_specs.sh` downloads all sources into `testdata/specs/upstream/` | `scripts/fetch_specs.sh`, `scripts/specs.sources` (246 files) |
+| [x] P0.2 | `testdata/specs/MANIFEST.lock.json`: exact source URL, commit/tag, date, `sha256` per file | `testdata/specs/MANIFEST.lock.json` |
+| [x] P0.3 | Script verifies `sha256` against the manifest (re-run is reproducible) | `scripts/fetch_specs.sh --verify` / `make specs-verify` |
+| [x] P0.4 | x402 v2: `specs/x402-specification-v2.md` from `coinbase/x402` | `upstream/x402/specs/x402-specification-v2.md` |
+| [x] P0.5 | x402 MCP transport: `specs/transports-v2/mcp.md`; payment-required signal format fixed from the reference package | `upstream/x402/specs/transports-v2/mcp.md`; signal in `SPEC_LOCK_NOTES.md` X6 |
+| [x] P0.6 | x402 v1 spec (needed for v1 compatibility, SPEC header) | `upstream/x402/specs/x402-specification-v1.md`, `transports-v1/*` |
+| [x] P0.7 | ACP `2026-04-17`: spec + OpenAPI/JSON schemas, product feed schema, MCP binding | `upstream/acp/spec/2026-04-17/**`, `docs/mcp-binding.md` |
+| [x] P0.8 | Stripe `shared_payment_granted_token` docs: exact API version header and `capture_method` behavior | `upstream/stripe/*.md` |
+| [x] P0.9 | UCP `2026-08-25`: spec + JSON schemas, `/.well-known/ucp`, `ES256` key placement, `3DS2` escalation | `upstream/ucp/source/**`, `docs/specification/**` (tag v2026-08-25) |
+| [x] P0.10 | IETF Web Bot Auth drafts (`draft-meunier-web-bot-auth-architecture` + related) | `upstream/webbotauth/*.txt` (-05 and successors) |
+| [x] P0.11 | RFC 9421 text and its test vectors | `upstream/rfc/rfc9421.txt` (Appendix B vectors, line ranges in `digests/webbotauth-rfc9421.md` §3) |
+| [x] P0.12 | `testdata/specs/SPEC_LOCK_NOTES.md`: every emitter cross-checked against sources; every difference vs SPEC.md recorded (upstream wins) | `testdata/specs/SPEC_LOCK_NOTES.md`, `testdata/specs/digests/*.md` |
+| [x] P0.13 | Confirm Stripe API version for `stripe.api_version_header` (SPEC §6 placeholder `2026-03-31.basil`) | S1: `2026-09-30.preview` |
+| [x] P0.14 | Confirm USDC preset parameters (address, EIP-712 name/version, decimals) against primary sources | X-table rows 1-2 in `digests/x402.md` §10: MATCH |
 
 ## Phase 1 — Core, adapter, storage, content (SPEC §7.3)
 
@@ -176,8 +176,16 @@ Legend: `[ ]` not started · `[~]` in progress · `[x]` done with evidence · `[
 
 | ID | What | Why | Picked up in |
 | --- | --- | --- | --- |
+| D1 | `resources_au` trigger guards the FTS5 delete with `old.render_status = 'ok'` | Verbatim SPEC trigger corrupts the index for re-rendered CSR pages (reproduced in a test) | Phase 1 (done) |
+| D2 | Extra tables/indexes `kv`, `webhook_targets` and lookup indexes (`schema_ext_v1.sql`) | Sync cursors, platform webhook targets, worker query plans | Phase 1 (done) |
+| D3 | Config additions: `global.internal_bypass_token_file`, `global.log_level`, `identity.trusted_keys`, `identity.preview_bot_rate_per_minute`, `content.max_pages/title/description`, `mcp.upstream_timeout`, `commerce.session_idle_ttl/currency/allow_x402_for_physical/webhook/digital/ucp`, `acp.webhook_url/webhook_secret_env`, `stripe.base_url`, `x402.network/asset/eip712_*/decimals/upstream_timeout/max_timeout_seconds/voucher_secret_file`, `facilitator.auth_header_env/api_key_*` | Needed by SPEC behaviors that the reference config does not spell out | All phases |
+| D4 | Receipt state `settlement_pending` | x402 v2 `/settle` can be pending (SPEC_LOCK_NOTES X5) | Phase 2 |
+| D5 | ACP feed export is unsigned JSON Lines (gz) + optional push | ACP has no feed signing (A1) | Phase 3 |
+| D6 | `selected_fulfillment_id` stores a JSON array | ACP uses `selected_fulfillment_options[]` (A6) | Phase 3 |
+| D7 | No agent-side 3DS (`authentication_metadata` / UCP authentication extension); Stripe 3DS via `requires_escalation` + `continue_url` | Stripe SPT performs 3DS through a redirect (A8, U4) | Phase 3 |
 
 ## Phase log
 
 | Phase | Closed on | Commit | Notes |
 | --- | --- | --- | --- |
+| 0 | 2026-12-04 | see git log ("Close Phase 0") | All P0 items done; differences recorded in `SPEC_LOCK_NOTES.md` |

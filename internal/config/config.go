@@ -382,6 +382,10 @@ func (c *Config) ApplyDefaults() {
 		if cm.ACP.FeedExportPath == "" {
 			cm.ACP.FeedExportPath = "/_agentgate/feeds/acp.ndjson.gz"
 		}
+		if cm.Stripe.APIVersionHeader == "" {
+			// Version used by the frozen Shared Payment Token docs (SPEC_LOCK_NOTES S1).
+			cm.Stripe.APIVersionHeader = "2026-09-30.preview"
+		}
 		if cm.Stripe.BaseURL == "" {
 			cm.Stripe.BaseURL = "https://api.stripe.com"
 		}

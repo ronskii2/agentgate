@@ -65,7 +65,7 @@ sites:
       stripe:
         enabled: true
         restricted_key_env: "STRIPE_RESTRICTED_KEY" # strictly rk_live_... or rk_test_...
-        api_version_header: "2026-03-31.basil"      # to be confirmed from the Phase 0 files
+        api_version_header: "2026-09-30.preview"    # confirmed in Phase 0 (SPEC_LOCK_NOTES S1)
 
     x402:
       enabled: true
