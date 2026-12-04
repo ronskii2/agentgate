@@ -43,6 +43,25 @@ brew install ronskii2/tap/agentgate
 docker pull ghcr.io/ronskii2/agentgate:latest
 ```
 
+## Check your site in 5 seconds
+
+Before changing any config, run `agentgate audit` against any public URL to see what
+AI agents actually get from your site:
+
+```sh
+agentgate audit https://yoursite.com --profile docs      # or: api | store | wordpress
+```
+
+Real run against `https://caddyserver.com/` (`docs` profile):
+
+- **Audit result:** `26/100` — HTTPS passes, while `/llms.txt`, `Accept: text/markdown`,
+  and `/mcp` return `404` (commerce checks are marked `n/a` and not penalized).
+- **HTML → Markdown conversion** on `https://caddyserver.com/docs/quick-starts/caddyfile`
+  (deterministic Readability + CommonMark, zero LLM calls):
+  `37,258 bytes (14,039 tokens)` → `1,772 bytes (454 tokens)` — **96.8% fewer tokens**,
+  with navigation, sidebars, scripts, and footers stripped while preserving prose, links,
+  and code blocks.
+
 ## Quick start
 
 ```sh
@@ -56,6 +75,24 @@ agentgate audit https://shop.example.com
 Operator guides: [`front_proxy` mode](docs/operator-front-proxy.md) (AgentGate is the
 web server) and [`sidecar` mode](docs/operator-sidecar.md) (behind an existing
 Nginx, Apache or LiteSpeed). Ready-made test beds live in [`examples/`](examples/).
+
+## Set up with your AI coding agent
+
+You can hand this prompt directly to Claude Code, Codex, Cursor, or another coding agent
+to audit your site, configure AgentGate, and walk you through external merchant
+registration (Stripe restricted keys, OpenAI/Stripe ACP, Google Merchant Center UCP):
+
+```text
+Set up AgentGate (https://github.com/ronskii2/agentgate) for my site <https://YOUR-DOMAIN>:
+1. Run `agentgate audit https://YOUR-DOMAIN --profile <docs|api|store|wordpress>` and summarize what is missing.
+2. Choose `front_proxy` or `sidecar` (Nginx / Apache / LiteSpeed) to match my hosting stack, run `agentgate init`, and generate `agentgate.yaml` plus any sidecar snippets.
+3. Configure secrets strictly through environment variables (never put API keys or wallet keys into YAML or git), then run `agentgate validate --config agentgate.yaml` until there are zero errors.
+4. Walk me step-by-step through the merchant onboarding checklists that require my account:
+   - Stripe: create a restricted key (`rk_live_*` / `rk_test_*`) with Payment Intents (write), Charges & Refunds (write), and Shared Payment Tokens (read).
+   - ACP (ChatGPT Instant Checkout): prepare the merchant profile, `/_agentgate/feeds/acp.ndjson.gz` feed URL, and `/acp/*` endpoints for the OpenAI/Stripe merchant application.
+   - UCP (Google Shopping): verify `/.well-known/ucp` and `/.well-known/jwks.json`, then guide me to link the store in Google Merchant Center.
+   - x402 (if enabled): verify my non-custodial EVM `pay_to` wallet address, facilitator credentials, and `dry_run: false` cutover.
+```
 
 ## Commands
 
