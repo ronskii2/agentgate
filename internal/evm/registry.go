@@ -85,3 +85,14 @@ func IsPlaceholderAddress(addr string) bool {
 	}
 	return false
 }
+
+// v1Networks maps CAIP-2 ids to the legacy x402 v1 network names
+// (testdata/specs/upstream x402-specification-v1.md:549-550).
+var v1Networks = map[string]string{
+	"eip155:8453":  "base",
+	"eip155:84532": "base-sepolia",
+}
+
+// V1NetworkName returns the x402 v1 network name for a CAIP-2 id, or "" when v1 has no
+// name for that network (v1 payments are then not offered).
+func V1NetworkName(caip2 string) string { return v1Networks[caip2] }

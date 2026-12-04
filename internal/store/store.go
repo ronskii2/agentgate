@@ -25,8 +25,11 @@ var schemaV1 string
 //go:embed schema_ext_v1.sql
 var schemaExtV1 string
 
+//go:embed schema_ext_v2.sql
+var schemaExtV2 string
+
 // migrations are applied in order; PRAGMA user_version records the last one applied.
-var migrations = []string{schemaV1, schemaExtV1}
+var migrations = []string{schemaV1, schemaExtV1, schemaExtV2}
 
 // Pragmas applied to every connection (SPEC §4, §2.5).
 var Pragmas = []string{

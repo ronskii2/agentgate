@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agentgate.invalid/schemas/x402.schema.json",
+  "$comment": "Derived field-by-field from the frozen x402 specification tables (the upstream repository publishes no JSON Schema). v2: testdata/specs/upstream/x402/specs/x402-specification-v2.md:110-141 (PaymentRequired, PaymentRequirements, ResourceInfo), :242-252 (SettleResponse). v1: x402-specification-v1.md:101-124 (PaymentRequirementsResponse), :203-211 (SettlementResponse). Optional fields of the foundation copy (errorMessage) are allowed.",
+  "$defs": {
+    "ResourceInfo": {
+      "type": "object",
+      "required": ["url"],
+      "properties": {
+        "url": {"type": "string", "minLength": 1},
+        "description": {"type": "string"},
+        "mimeType": {"type": "string"},
+        "serviceName": {"type": "string", "maxLength": 32},
+        "tags": {"type": "array", "maxItems": 5, "items": {"type": "string", "maxLength": 32}},
+        "iconUrl": {"type": "string", "maxLength": 2048}
+      }
+    },
+    "PaymentRequirementsV2": {
+      "type": "object",
+      "required": ["scheme", "network", "amount", "asset", "payTo", "maxTimeoutSeconds"],
+      "properties": {
+        "scheme": {"type": "string"},
+        "network": {"type": "string", "pattern": "^[-a-z0-9]{3,8}:[-_a-zA-Z0-9]{1,32}$"},
+        "amount": {"type": "string", "pattern": "^[0-9]+$"},
+        "asset": {"type": "string"},
+        "payTo": {"type": "string"},
+        "maxTimeoutSeconds": {"type": "number"},
+        "extra": {"type": "object"}
+      }
+    },
+    "PaymentRequiredV2": {
+      "type": "object",
+      "required": ["x402Version", "resource", "accepts"],
+      "properties": {
+        "x402Version": {"const": 2},
+        "error": {"type": "string"},
+        "resource": {"$ref": "#/$defs/ResourceInfo"},
+        "accepts": {"type": "array", "items": {"$ref": "#/$defs/PaymentRequirementsV2"}},
+        "extensions": {"type": "object"}
+      }
+    },
+    "SettleResponseV2": {
+      "type": "object",
+      "required": ["success", "transaction", "network"],
+      "properties": {
+        "success": {"type": "boolean"},
+        "errorReason": {"type": "string"},
+        "errorMessage": {"type": "string"},
+        "payer": {"type": "string"},
+        "transaction": {"type": "string"},
+        "network": {"type": "string"},
+        "amount": {"type": "string"},
+        "extensions": {"type": "object"}
+      },
+      "if": {"properties": {"errorReason": {"const": "settlement_pending"}}, "required": ["errorReason"]},
+      "then": {"properties": {"transaction": {"minLength": 1}}}
+    },
+    "PaymentRequirementsV1": {
+      "type": "object",
+      "required": ["scheme", "network", "maxAmountRequired", "asset", "payTo", "resource", "description", "maxTimeoutSeconds"],
+      "properties": {
+        "scheme": {"type": "string"},
+        "network": {"type": "string"},
+        "maxAmountRequired": {"type": "string", "pattern": "^[0-9]+$"},
+        "asset": {"type": "string"},
+        "payTo": {"type": "string"},
+        "resource": {"type": "string"},
+        "description": {"type": "string"},
+        "mimeType": {"type": "string"},
+        "outputSchema": {"type": "object"},
+        "maxTimeoutSeconds": {"type": "number"},
+        "extra": {"type": "object"}
+      }
+    },
+    "PaymentRequirementsResponseV1": {
+      "type": "object",
+      "required": ["x402Version", "error", "accepts"],
+      "properties": {
+        "x402Version": {"const": 1},
+        "error": {"type": "string"},
+        "accepts": {"type": "array", "items": {"$ref": "#/$defs/PaymentRequirementsV1"}}
+      }
+    },
+    "SettlementResponseV1": {
+      "type": "object",
+      "required": ["success", "transaction", "network", "payer"],
+      "properties": {
+        "success": {"type": "boolean"},
+        "errorReason": {"type": "string"},
+        "transaction": {"type": "string"},
+        "network": {"type": "string"},
+        "payer": {"type": "string"}
+      }
+    },
+    "MCPPaymentRequiredResult": {
+      "$comment": "x402 transports-v2/mcp.md:16-30: tool result with isError true, structuredContent = PaymentRequired, content[0].text = the same JSON.",
+      "type": "object",
+      "required": ["isError", "structuredContent", "content"],
+      "properties": {
+        "isError": {"const": true},
+        "structuredContent": {"$ref": "#/$defs/PaymentRequiredV2"},
+        "content": {"type": "array", "minItems": 1, "items": {"type": "object", "required": ["type", "text"], "properties": {"type": {"const": "text"}, "text": {"type": "string"}}}}
+      }
+    }
+  }
+}

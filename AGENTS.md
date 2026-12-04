@@ -36,4 +36,4 @@
   Never report a skipped live check as passed.
 
 ## Toolchain
-- Go 1.26+ (`go.mod` declares `go 1.26`). Build with `CGO_ENABLED=0 -trimpath`.
+- Go 1.26.10+ (`go.mod` declares `go 1.26.10`, required by the x402 Go module). Build with `CGO_ENABLED=0 -trimpath`.

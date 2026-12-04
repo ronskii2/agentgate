@@ -13,6 +13,7 @@ import (
 	_ "github.com/ronskii2/agentgate/internal/adapter"
 	"github.com/ronskii2/agentgate/internal/cli"
 	_ "github.com/ronskii2/agentgate/internal/gateway"
+	_ "github.com/ronskii2/agentgate/internal/pay402"
 )
 
 func main() {

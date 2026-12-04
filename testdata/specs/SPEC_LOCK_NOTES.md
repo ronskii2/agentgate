@@ -29,7 +29,7 @@ policy (not protocol) keep the SPEC behavior.
 | X7 | `_meta["x402/payment"]`, `_meta["x402/payment-response"]` | Match | — |
 | X8 | `result._meta["x402/retry-voucher"]` | Not in source (AgentGate-specific) | Kept as SPEC says (risk of a future collision is noted). |
 | X9 | 402 when the signature lifetime is too short | No dedicated reason code | Reason `invalid_exact_evm_payload_authorization_valid_before` (closest registered code). |
-| X10 | Facilitator driver `cdp` | No CDP URL or auth scheme in any frozen source | `cdp` is an `http_facilitator` with CDP defaults; authentication is supplied by the operator (`auth_header_env`). Live-tested only in `conformance-live`. |
+| X10 | Facilitator driver `cdp` | No CDP URL or auth scheme in any frozen source | `cdp` is an `http_facilitator` whose URL and `Authorization` header value (`auth_header_env`) are supplied by the operator; AgentGate does not mint CDP API tokens (`api_key_*_env` only produce a warning). Live-tested only in `conformance-live`. |
 | X11 | EIP-1271 / EIP-6492 support | Not a protocol requirement; the Go reference facilitator supports both | Facilitator responsibility; documented. |
 | X12 | 429 after 10 aborted upstream failures | Not in source | AgentGate policy, kept. |
 
@@ -82,3 +82,10 @@ policy (not protocol) keep the SPEC behavior.
 | ID | Issue | Decision |
 | --- | --- | --- |
 | D1 | `resources_au` in SPEC §4 issues an FTS5 `'delete'` for rows that were never indexed (`render_status != 'ok'`). With external-content FTS5 this cancels a later insert: a page that was first a CSR shell and later rendered can never be found. Reproduced in `internal/store/store_test.go:TestFTSNonOKRowsAndUpdates`. | The delete is guarded with `WHERE old.render_status = 'ok'`. |
+
+## x402 schemas used by conformance tests
+
+The x402 repository publishes field tables, not JSON Schema. `testdata/specs/schemas/x402.schema.json`
+is derived field-by-field from the frozen tables (line citations in its `$comment`) and every
+x402 response produced by the end-to-end tests is validated against it.
+

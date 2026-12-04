@@ -328,8 +328,16 @@ func validateX402(is *Issues, p string, s *Site) {
 			is.errf("%s: x402.facilitator.url is required", p)
 		}
 	case "cdp":
-		if x.Facilitator.APIKeyIDEnv == "" || x.Facilitator.APIKeySecretEnv == "" {
-			is.errf("%s: facilitator driver cdp requires api_key_id_env and api_key_secret_env", p)
+		// No frozen source defines the CDP endpoint or its authentication
+		// (SPEC_LOCK_NOTES X10): the operator supplies both.
+		if x.Facilitator.URL == "" {
+			is.errf("%s: x402.facilitator.url is required for driver cdp", p)
+		}
+		if x.Facilitator.AuthHeaderEnv == "" {
+			is.errf("%s: facilitator driver cdp requires auth_header_env (an environment variable holding the Authorization header value)", p)
+		}
+		if x.Facilitator.APIKeyIDEnv != "" || x.Facilitator.APIKeySecretEnv != "" {
+			is.warnf("%s: facilitator api_key_id_env/api_key_secret_env are not used; AgentGate does not mint CDP tokens, set auth_header_env", p)
 		}
 	case "http_facilitator":
 		if x.Facilitator.URL == "" {
@@ -343,6 +351,11 @@ func validateX402(is *Issues, p string, s *Site) {
 		if u == nil || !isLoopback(u.Hostname()) {
 			is.errf("%s: x402.facilitator.url must be https (plain http only for loopback)", p)
 		}
+	}
+	// The Go client signs validBefore = now + maxTimeoutSeconds, so the advertised
+	// timeout must cover the lifetime window of SPEC §5.3.2 plus client latency.
+	if minT := int(x.UpstreamTimeout.D().Seconds()) + 35 + 10; x.MaxTimeoutSeconds < minT {
+		is.errf("%s: x402.max_timeout_seconds (%d) must be at least upstream_timeout + 45s (%d), otherwise signed payments expire before settlement", p, x.MaxTimeoutSeconds, minT)
 	}
 	if x.MaxInflightPerPayer < 1 {
 		is.errf("%s: x402.max_inflight_per_payer must be >= 1", p)
