@@ -163,7 +163,7 @@ Legend: `[ ]` not started · `[~]` in progress · `[x]` done with evidence · `[
 | [ ] P4.5 | `agentgate refunds` (`list`, mark `refunded_manually` with `refund_tx`) | §5.3, §7.3 | |
 | [ ] P4.6 | `agentgate top` (bubbletea TUI over `agent_events`) | §7.1, §7.3 | |
 | [ ] P4.7 | `examples/` test beds, including `examples/02-woocommerce-full` | §7.3, §8.2 | |
-| [ ] P4.8 | `.goreleaser.yaml` + own Homebrew tap (`brew install <org>/tap/agentgate`); distroless OCI image | §7.3, §8.1 | |
+| [ ] P4.8 | `.goreleaser.yaml` + own Homebrew tap (`brew install ronskii2/tap/agentgate`); distroless OCI image | §7.3, §8.1 | |
 | [ ] P4.9 | `make bench` (vegeta 1000 RPS / 100 conns / 60 s): HTML overhead p99 ≤ 1.5 ms vs stock Caddy; `*.md` p99 ≤ 3.0 ms | §8.1 | |
 | [ ] P4.10 | Memory: ≤ 120 MiB idle (1 site, 10k pages, 50k offers), ≤ +15 MiB per extra site | §8.1 | |
 | [ ] P4.11 | Sizes: binary ≤ 95 MiB; image layer ≤ 40 MiB compressed, ≤ 100 MiB uncompressed | §8.1 | |
