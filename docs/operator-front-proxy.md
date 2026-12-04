@@ -92,7 +92,10 @@ sudo systemctl enable --now agentgate
 
 `secrets.env` holds lines such as `STRIPE_RESTRICTED_KEY=rk_live_…`,
 `WC_CONSUMER_KEY=ck_…`, `ACP_PLATFORM_BEARER_KEYS=…`. Stripe keys must be
-**restricted** keys (`rk_live_…` / `rk_test_…`); secret keys `sk_…` are refused.
+**restricted** keys (`rk_live_…` / `rk_test_…`); full-access keys `sk_…` are refused.
+Create one in the Stripe Dashboard: API keys → Create secret key → Custom
+permissions, with Payment Intents — write, Charges and Refunds — write (refunds when
+an order cannot be placed) and Shared Payment Tokens — read.
 
 ## 4. Check it
 

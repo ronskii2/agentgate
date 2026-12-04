@@ -57,9 +57,16 @@ export WOO_TEST_BASE_URL=http://localhost:8081
 export WOO_TEST_CONSUMER_KEY=... WOO_TEST_CONSUMER_SECRET=...   # from .env
 export STRIPE_RESTRICTED_TEST_KEY=rk_test_...
 export BASE_SEPOLIA_RPC_URL=https://sepolia.base.org X402_TEST_BUYER_KEY=0x...
+export X402_TEST_PAY_TO=0x...                        # optional, another wallet you own
+export X402_TEST_FACILITATOR_URL=https://...         # optional, any x402 v2 facilitator for eip155:84532
 make conformance-live
 ```
 
-The restricted key needs write access to PaymentIntents and read access to Refunds.
+The buyer wallet needs Base Sepolia test USDC (for example from Circle's testnet
+faucet); it needs no ETH, the facilitator pays the gas.
+
+The restricted key (Stripe Dashboard → API keys → Create secret key → Custom
+permissions) needs: Payment Intents — write, Charges and Refunds — write, Shared
+Payment Token Test Helpers — write, Shared Payment Tokens — read.
 The target refuses to start (exit 2) when any variable is missing, and a skipped live
 test fails it.
