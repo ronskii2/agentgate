@@ -4,6 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/ronskii2/agentgate)](https://github.com/ronskii2/agentgate/releases/latest)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/go-1.26%2B-00ADD8.svg)](go.mod)
+[![Glama MCP](https://glama.ai/mcp/servers/ronskii2/agentgate/badges/score.svg)](https://glama.ai/mcp/servers/ronskii2/agentgate)
 
 AgentGate is an open-source gateway for the agentic web. It is a single static
 [Caddy v2](https://caddyserver.com) binary that sits in front of an existing
