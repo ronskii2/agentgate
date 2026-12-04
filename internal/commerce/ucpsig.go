@@ -143,7 +143,8 @@ func (s *Signer) SignRequest(req *http.Request, body []byte) error {
 		req.Header.Set("Content-Digest", ContentDigest(body))
 		comps = append(comps, "content-digest", "content-type")
 	}
-	il := httpsig.InnerList{Params: httpsig.Params{{Key: "created", Value: time.Now().Unix()}, {Key: "keyid", Value: s.Kid}}}
+	now := time.Now().Unix()
+	il := httpsig.InnerList{Params: httpsig.Params{{Key: "created", Value: now}, {Key: "expires", Value: now + 300}, {Key: "keyid", Value: s.Kid}}}
 	for _, c := range comps {
 		il.Items = append(il.Items, httpsig.Item{Value: c})
 	}
@@ -186,10 +187,18 @@ type cachedProfile struct {
 	fetched time.Time
 }
 
+const (
+	maxProfileCache = 128
+	maxUCPSigAge    = 24 * time.Hour
+	ucpClockSkew    = 60 * time.Second
+)
+
 // UCPAuth verifies UCP platform requests.
 type UCPAuth struct {
 	// Origins are trusted platform profile origins (identity.trusted_key_directories).
 	Origins []string
+	// ExactURLs are full profile URLs allowed when a configured directory specifies a path.
+	ExactURLs map[string]bool
 	// Keys are trusted platform keys by kid (commerce.ucp.trusted_platform_keys).
 	Keys map[string]*httpsig.Key
 	// Fetch retrieves a profile; replaceable in tests.
@@ -201,13 +210,18 @@ type UCPAuth struct {
 
 // NewUCPAuth builds the verifier from configuration.
 func NewUCPAuth(directories, keys []string) (*UCPAuth, error) {
-	a := &UCPAuth{Keys: map[string]*httpsig.Key{}, cache: map[string]cachedProfile{}}
+	a := &UCPAuth{ExactURLs: map[string]bool{}, Keys: map[string]*httpsig.Key{}, cache: map[string]cachedProfile{}}
 	for _, d := range directories {
 		u, err := url.Parse(d)
 		if err != nil || u.Scheme != "https" || u.Host == "" {
 			return nil, fmt.Errorf("trusted_key_directories: %q is not an https URL", d)
 		}
-		a.Origins = append(a.Origins, "https://"+strings.TrimSuffix(strings.ToLower(u.Host), ":443"))
+		origin := "https://" + strings.TrimSuffix(strings.ToLower(u.Host), ":443")
+		if u.Path != "" && u.Path != "/" {
+			a.ExactURLs[origin+u.Path] = true
+		} else {
+			a.Origins = append(a.Origins, origin)
+		}
 	}
 	for i, k := range keys {
 		key, err := httpsig.ParseJWK([]byte(k))
@@ -220,8 +234,7 @@ func NewUCPAuth(directories, keys []string) (*UCPAuth, error) {
 		}
 		a.Keys[kid] = key
 	}
-	client := netguard.Client(netguard.Options{Timeout: 10 * time.Second})
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client := netguard.Client(netguard.Options{Timeout: 10 * time.Second, NoRedirects: true})
 	a.Fetch = func(ctx context.Context, u string) (*platformProfile, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
@@ -247,10 +260,21 @@ func NewUCPAuth(directories, keys []string) (*UCPAuth, error) {
 
 func (a *UCPAuth) trusted(profile string) bool {
 	u, err := url.Parse(profile)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	if strings.Contains(u.Path, "..") {
 		return false
 	}
 	origin := "https://" + strings.TrimSuffix(strings.ToLower(u.Host), ":443")
+	if a.ExactURLs[origin+u.Path] {
+		return true
+	}
+	// When only an origin is allowlisted, restrict fetches to /.well-known/ paths so
+	// arbitrary user-controlled JSON on the same domain cannot supply signing keys.
+	if !strings.HasPrefix(u.Path, "/.well-known/") {
+		return false
+	}
 	for _, o := range a.Origins {
 		if o == origin {
 			return true
@@ -277,6 +301,18 @@ func (a *UCPAuth) profile(ctx context.Context, u string, force bool) (*platformP
 		return nil, err
 	}
 	a.mu.Lock()
+	if len(a.cache) >= maxProfileCache {
+		// Evict expired entries first, else clear to bound memory.
+		now := time.Now()
+		for k, v := range a.cache {
+			if now.Sub(v.fetched) >= 5*time.Minute {
+				delete(a.cache, k)
+			}
+		}
+		if len(a.cache) >= maxProfileCache {
+			a.cache = map[string]cachedProfile{}
+		}
+	}
 	a.cache[u] = cachedProfile{p: p, fetched: time.Now()}
 	a.mu.Unlock()
 	return p, nil
@@ -326,35 +362,59 @@ func (a *UCPAuth) Verify(ctx context.Context, r *http.Request, scheme string, bo
 	if err != nil {
 		return nil, &ucpFailure{401, "signature_invalid", err.Error()}
 	}
-	// signatures.md:724-727: the digest is checked after the signature is found.
-	if len(body) > 0 {
-		cd := r.Header.Get("Content-Digest")
+	// signatures.md:724-727: check Content-Digest whenever a body is present OR
+	// whenever Content-Digest was sent (prevents body-stripping replay attacks).
+	cd := r.Header.Get("Content-Digest")
+	if len(body) > 0 || cd != "" {
 		if cd == "" || !checkContentDigest(cd, body) {
 			return nil, &ucpFailure{400, "digest_mismatch", "Content-Digest is missing or does not match the body"}
 		}
 	}
-	var prof *platformProfile
-	if a.trusted(agent) {
-		prof, err = a.profile(ctx, agent, false)
-		if err != nil && len(a.Keys) == 0 {
-			return nil, &ucpFailure{424, "profile_unreachable", "the platform profile could not be fetched"}
-		}
-	} else if len(a.Keys) == 0 {
+	isTrusted := a.trusted(agent)
+	if !isTrusted && len(a.Keys) == 0 {
 		return nil, &ucpFailure{403, "profile_not_trusted", "the platform profile is not on this store's allowlist"}
 	}
 	m := httpsig.FromRequest(r, scheme)
+	now := time.Now()
+	var prof *platformProfile
+	var profFetched bool
 	fail := &ucpFailure{401, "key_not_found", "no trusted key matches the signature keyid"}
 	for _, sig := range sigs {
 		if t := sig.StringParam("tag"); t != "" && t != "web-bot-auth" {
 			continue
 		}
-		kid := sig.StringParam("keyid")
-		key, fromProfile := a.lookup(ctx, agent, prof, kid)
-		if key == nil {
+		created, okC := sig.IntParam("created")
+		expires, okE := sig.IntParam("expires")
+		if !okC || !okE {
+			fail = &ucpFailure{401, "signature_invalid", "created and expires signature parameters are required"}
+			continue
+		}
+		if time.Unix(expires, 0).Before(now) {
+			fail = &ucpFailure{401, "signature_invalid", "the signature has expired"}
+			continue
+		}
+		if time.Unix(created, 0).After(now.Add(ucpClockSkew)) {
+			fail = &ucpFailure{401, "signature_invalid", "signature created time is in the future"}
+			continue
+		}
+		if expires <= created || time.Unix(expires, 0).Sub(time.Unix(created, 0)) > maxUCPSigAge || now.Sub(time.Unix(created, 0)) > maxUCPSigAge {
+			fail = &ucpFailure{401, "signature_invalid", "signature lifetime exceeds 24h"}
 			continue
 		}
 		if !coverageOK(sig, r, body) {
 			fail = &ucpFailure{401, "signature_invalid", "the signature does not cover the required components"}
+			continue
+		}
+		kid := sig.StringParam("keyid")
+		if isTrusted && !profFetched {
+			profFetched = true
+			prof, err = a.profile(ctx, agent, false)
+			if err != nil && len(a.Keys) == 0 {
+				return nil, &ucpFailure{424, "profile_unreachable", "the platform profile could not be fetched"}
+			}
+		}
+		key, fromProfile := a.lookup(ctx, agent, prof, kid)
+		if key == nil {
 			continue
 		}
 		alg, err := httpsig.AlgorithmFor(key, sig.StringParam("alg"))
@@ -365,10 +425,6 @@ func (a *UCPAuth) Verify(ctx context.Context, r *http.Request, scheme string, bo
 		base, err := httpsig.Base(m, sig)
 		if err != nil {
 			fail = &ucpFailure{401, "signature_invalid", err.Error()}
-			continue
-		}
-		if exp, ok := sig.IntParam("expires"); ok && exp < time.Now().Unix() {
-			fail = &ucpFailure{401, "signature_invalid", "the signature has expired"}
 			continue
 		}
 		if err := httpsig.Verify(alg, key.Public, base, sig.Value); err != nil {
@@ -419,13 +475,18 @@ func coverageOK(sig *httpsig.Signature, r *http.Request, body []byte) bool {
 	if r.URL.RawQuery != "" {
 		need = append(need, "@query")
 	}
-	for _, h := range []string{"ucp-agent", "signature-agent", "idempotency-key"} {
+	for _, h := range []string{"ucp-agent", "idempotency-key"} {
 		if r.Header.Get(h) != "" {
 			need = append(need, h)
 		}
 	}
+	if r.Header.Get("signature-agent") != "" && !sig.CoversAny("signature-agent") {
+		return false
+	}
 	if len(body) > 0 {
 		need = append(need, "content-digest", "content-type")
+	} else if r.Header.Get("Content-Digest") != "" {
+		need = append(need, "content-digest")
 	}
 	for _, n := range need {
 		if !sig.Covers(n) {

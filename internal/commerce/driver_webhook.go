@@ -72,6 +72,19 @@ func (w *webhookBackend) Orders() OrderBackend { return w }
 
 func (w *webhookBackend) secret() []byte { return []byte(os.Getenv(w.secretEnv)) }
 
+type webhookError struct {
+	Status  int
+	Method  string
+	Message string
+}
+
+func (e *webhookError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("merchant backend: %s %d: %s", e.Method, e.Status, e.Message)
+	}
+	return fmt.Sprintf("merchant backend: %s %d", e.Method, e.Status)
+}
+
 func (w *webhookBackend) call(ctx context.Context, method, url string, in, out any) error {
 	var body []byte
 	if in != nil {
@@ -93,7 +106,7 @@ func (w *webhookBackend) call(ctx context.Context, method, url string, in, out a
 		return errNotFound
 	}
 	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("merchant backend: %s %d", method, resp.StatusCode)
+		return &webhookError{Status: resp.StatusCode, Method: method, Message: strings.TrimSpace(string(rb))}
 	}
 	if out != nil {
 		return json.Unmarshal(rb, out)
@@ -163,6 +176,21 @@ func (w *webhookBackend) Quote(ctx context.Context, s *Session) error {
 	for i := range s.Lines {
 		if r, ok := byOffer[s.Lines[i].OfferID]; ok {
 			s.Lines[i].UnitMinor, s.Lines[i].TotalMinor, s.Lines[i].TaxMinor, s.Lines[i].Available = r.UnitMinor, r.TotalMinor, r.TaxMinor, r.Available
+			if r.Title != "" {
+				s.Lines[i].Title = r.Title
+			}
+			if r.Kind != "" {
+				s.Lines[i].Kind = r.Kind
+			}
+			if r.SKU != "" {
+				s.Lines[i].SKU = r.SKU
+			}
+			if r.URL != "" {
+				s.Lines[i].URL = r.URL
+			}
+			if r.ImageURL != "" {
+				s.Lines[i].ImageURL = r.ImageURL
+			}
 		} else {
 			s.Lines[i].Available = false
 		}

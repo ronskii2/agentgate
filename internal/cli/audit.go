@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -340,7 +341,7 @@ func RunAudit(ctx context.Context, rawURL string, o AuditOptions) (*AuditReport,
 		add(AuditCheck{ID: "openapi", Title: "OpenAPI description", Status: StatusPass, Detail: openapi, Profiles: []string{ProfileAPI}, Weight: 2})
 	} else {
 		add(AuditCheck{ID: "openapi", Title: "OpenAPI description", Status: StatusWarn, Detail: "not found at common paths (it may exist privately)", Profiles: []string{ProfileAPI}, Weight: 2,
-			Fix: "give AgentGate your OpenAPI file (mcp.openapi_file) to publish read-only tools over MCP"})
+			Fix: "give AgentGate your OpenAPI file (mcp.openapi_spec) to publish read-only tools over MCP"})
 	}
 	initReq := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"agentgate-audit","version":"1"}}}`)
 	mcp := a.post(o.MCPPath, map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}, initReq)
@@ -437,8 +438,17 @@ func (a *auditor) samplePages(sitemaps []string, max int) []string {
 			if !f.ok() {
 				continue
 			}
-			isIndex := bytes.Contains(f.body, []byte("<sitemapindex"))
-			for _, m := range locRe.FindAllSubmatch(f.body, -1) {
+			body := f.body
+			if len(body) > 2 && body[0] == 0x1f && body[1] == 0x8b {
+				if zr, err := gzip.NewReader(bytes.NewReader(body)); err == nil {
+					if dec, err := io.ReadAll(io.LimitReader(zr, 10<<20)); err == nil {
+						body = dec
+					}
+					_ = zr.Close()
+				}
+			}
+			isIndex := bytes.Contains(body, []byte("<sitemapindex"))
+			for _, m := range locRe.FindAllSubmatch(body, -1) {
 				loc := string(m[1])
 				if seen[loc] {
 					continue

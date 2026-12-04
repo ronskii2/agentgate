@@ -35,7 +35,8 @@ const (
 const (
 	outboxMaxAttempts = 15
 	outboxBaseDelay   = 30 * time.Second
-	outboxMaxDelay    = 6 * time.Hour
+	outboxMaxDelay    = 3 * time.Hour // 15 attempts complete in ~20.1h, within the 24h PII retention window
+	outboxLeaseSecs   = 60
 )
 
 // NewWebhookClient builds the HTTP client used for platform webhooks. Platform URLs
@@ -85,40 +86,58 @@ func (c *Core) Enqueue(ctx context.Context, tx *sql.Tx, s *Session, o *Order, ev
 		return err
 	}
 	now := store.Now()
-	_, err = tx.ExecContext(ctx, `INSERT INTO webhook_outbox (order_id, target_url, event_type, payload_json, next_attempt_at, created_at)
-		VALUES (?,?,?,?,?,?)`, o.OrderID, s.WebhookTarget, event, string(b), now, now)
+	_, err = tx.ExecContext(ctx, `INSERT INTO webhook_outbox (order_id, target_url, event_type, payload_json, next_attempt_at, created_at, webhook_id)
+		VALUES (?,?,?,?,?,?,?)`, o.OrderID, s.WebhookTarget, event, string(b), now, now, uuid4())
 	return err
 }
 
 type outboxRow struct {
-	id       int64
-	orderID  string
-	target   string
-	event    string
-	payload  []byte
-	attempts int
-	protocol string
+	id        int64
+	orderID   string
+	target    string
+	event     string
+	payload   []byte
+	attempts  int
+	protocol  string
+	webhookID string
+	createdAt int64
 }
 
-// DispatchOutbox delivers due webhooks. It returns the number delivered.
+// DispatchOutbox delivers due webhooks using a database lease so reloads cannot
+// send duplicates. It returns the number delivered.
 func (c *Core) DispatchOutbox(ctx context.Context) (int, error) {
 	now := store.Now()
-	rows, err := c.DB.QueryContext(ctx, `SELECT w.id, w.order_id, w.target_url, w.event_type, w.payload_json, w.attempts, o.protocol
-		FROM webhook_outbox w JOIN orders o ON o.order_id = w.order_id
-		WHERE w.status = 'pending' AND w.next_attempt_at <= ? ORDER BY w.id LIMIT 50`, now)
+	var due []outboxRow
+	err := c.DB.Tx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT w.id, w.order_id, w.target_url, w.event_type, w.payload_json, w.attempts, o.protocol, coalesce(w.webhook_id, ''), w.created_at
+			FROM webhook_outbox w JOIN orders o ON o.order_id = w.order_id
+			WHERE w.status = 'pending' AND w.next_attempt_at <= ? AND w.lease_expires_at <= ? ORDER BY w.id LIMIT 50`, now, now)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var r outboxRow
+			var p string
+			if rows.Scan(&r.id, &r.orderID, &r.target, &r.event, &p, &r.attempts, &r.protocol, &r.webhookID, &r.createdAt) == nil {
+				r.payload = []byte(p)
+				due = append(due, r)
+			}
+		}
+		rows.Close()
+		for i := range due {
+			if due[i].webhookID == "" {
+				due[i].webhookID = uuid4()
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE webhook_outbox SET lease_expires_at = ?, webhook_id = ? WHERE id = ?`,
+				now+outboxLeaseSecs, due[i].webhookID, due[i].id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return 0, err
 	}
-	var due []outboxRow
-	for rows.Next() {
-		var r outboxRow
-		var p string
-		if rows.Scan(&r.id, &r.orderID, &r.target, &r.event, &p, &r.attempts, &r.protocol) == nil {
-			r.payload = []byte(p)
-			due = append(due, r)
-		}
-	}
-	rows.Close()
 	if c.webhookClient == nil {
 		c.webhookClient = NewWebhookClient()
 	}
@@ -131,13 +150,13 @@ func (c *Core) DispatchOutbox(ctx context.Context) (int, error) {
 		now := store.Now()
 		if err == nil {
 			delivered++
-			_, _ = c.DB.ExecContext(ctx, `UPDATE webhook_outbox SET status = 'delivered', delivered_at = ?, attempts = attempts + 1 WHERE id = ?`, now, r.id)
+			_, _ = c.DB.ExecContext(ctx, `UPDATE webhook_outbox SET status = 'delivered', delivered_at = ?, attempts = attempts + 1, lease_expires_at = 0 WHERE id = ?`, now, r.id)
 			continue
 		}
 		n := r.attempts + 1
 		if n >= outboxMaxAttempts {
 			c.Log.Error("commerce: order webhook moved to dead_letter", zap.Int64("outbox_id", r.id), zap.String("order", r.orderID), zap.Error(err))
-			_, _ = c.DB.ExecContext(ctx, `UPDATE webhook_outbox SET status = 'dead_letter', attempts = ? WHERE id = ?`, n, r.id)
+			_, _ = c.DB.ExecContext(ctx, `UPDATE webhook_outbox SET status = 'dead_letter', attempts = ?, lease_expires_at = 0 WHERE id = ?`, n, r.id)
 			continue
 		}
 		delay := outboxBaseDelay << (n - 1)
@@ -146,7 +165,7 @@ func (c *Core) DispatchOutbox(ctx context.Context) (int, error) {
 		}
 		c.Log.Warn("commerce: order webhook delivery failed; will retry", zap.Int64("outbox_id", r.id), zap.Int("attempt", n),
 			zap.Duration("retry_in", delay), zap.Error(err))
-		_, _ = c.DB.ExecContext(ctx, `UPDATE webhook_outbox SET attempts = ?, next_attempt_at = ? WHERE id = ?`, n, now+int64(delay/time.Second), r.id)
+		_, _ = c.DB.ExecContext(ctx, `UPDATE webhook_outbox SET attempts = ?, next_attempt_at = ?, lease_expires_at = 0 WHERE id = ?`, n, now+int64(delay/time.Second), r.id)
 	}
 	return delivered, nil
 }
@@ -182,7 +201,11 @@ func (c *Core) deliver(ctx context.Context, r outboxRow) error {
 		if c.Signer == nil {
 			return fmt.Errorf("no UCP signing key")
 		}
-		req.Header.Set("Webhook-Id", uuid4())
+		wid := r.webhookID
+		if wid == "" {
+			wid = uuid4()
+		}
+		req.Header.Set("Webhook-Id", wid)
 		req.Header.Set("Webhook-Timestamp", fmt.Sprint(now.Unix()))
 		req.Header.Set("UCP-Agent", `profile="`+c.base()+`/.well-known/ucp"`)
 		if err := c.Signer.SignRequest(req, r.payload); err != nil {
@@ -201,13 +224,41 @@ func (c *Core) deliver(ctx context.Context, r outboxRow) error {
 	return nil
 }
 
+var errOrderPending = fmt.Errorf("order finalization in progress")
+
 // UpdateOrder applies an upstream order change (WooCommerce or merchant webhook)
 // and enqueues the platform notification in the same transaction.
 func (c *Core) UpdateOrder(ctx context.Context, upstreamID string, apply func(o *Order) (event string, changed bool)) error {
+	return c.updateOrderDedup(ctx, upstreamID, "", "", apply)
+}
+
+// updateOrderDedup applies an upstream order change with atomic inbound-webhook
+// deduplication inside the same transaction. If the order is not committed yet
+// because a checkout session is still processing, it returns errOrderPending
+// without marking deliveryID as seen so the webhook sender retries.
+func (c *Core) updateOrderDedup(ctx context.Context, upstreamID, source, deliveryID string, apply func(o *Order) (event string, changed bool)) error {
 	return c.DB.Tx(ctx, func(tx *sql.Tx) error {
 		o, err := loadOrder(ctx, tx, "upstream_order_id", upstreamID)
-		if err != nil || o == nil {
+		if err != nil {
 			return err
+		}
+		if o == nil {
+			var inflight int
+			_ = tx.QueryRowContext(ctx, `SELECT count(*) FROM checkout_sessions WHERE upstream_order_id = ? AND internal_state = 'processing'`, upstreamID).Scan(&inflight)
+			if inflight > 0 {
+				return errOrderPending
+			}
+			return nil
+		}
+		if source != "" && deliveryID != "" {
+			res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO inbound_webhooks (source, delivery_id, received_at) VALUES (?,?,?)`,
+				source, deliveryID, store.Now())
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				return nil
+			}
 		}
 		event, changed := apply(o)
 		if !changed {

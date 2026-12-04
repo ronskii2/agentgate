@@ -31,8 +31,11 @@ var schemaExtV2 string
 //go:embed schema_ext_v3.sql
 var schemaExtV3 string
 
+//go:embed schema_ext_v4.sql
+var schemaExtV4 string
+
 // migrations are applied in order; PRAGMA user_version records the last one applied.
-var migrations = []string{schemaV1, schemaExtV1, schemaExtV2, schemaExtV3}
+var migrations = []string{schemaV1, schemaExtV1, schemaExtV2, schemaExtV3, schemaExtV4}
 
 // Pragmas applied to every connection (SPEC §4, §2.5).
 var Pragmas = []string{
@@ -66,6 +69,12 @@ func Open(ctx context.Context, path, siteID string) (*DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return nil, err
 	}
+	// Pre-create with 0600 before SQLite opens it so that SQLite's -wal and -shm
+	// sidecar files inherit 0600 instead of the process umask (e.g. 0644).
+	if f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+		_ = f.Close()
+	}
+	_ = os.Chmod(path, 0o600)
 	sdb, err := sql.Open("sqlite", DSN(path))
 	if err != nil {
 		return nil, err
@@ -80,8 +89,14 @@ func Open(ctx context.Context, path, siteID string) (*DB, error) {
 		sdb.Close()
 		return nil, fmt.Errorf("migrate %s: %w", path, err)
 	}
-	_ = os.Chmod(path, 0o600)
+	chmodDBFiles(path)
 	return db, nil
+}
+
+func chmodDBFiles(path string) {
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		_ = os.Chmod(p, 0o600)
+	}
 }
 
 func (db *DB) migrate(ctx context.Context) error {
@@ -123,8 +138,8 @@ func (db *DB) Tx(ctx context.Context, fn func(*sql.Tx) error) error {
 	if err != nil {
 		return err
 	}
+	defer tx.Rollback()
 	if err := fn(tx); err != nil {
-		tx.Rollback()
 		return err
 	}
 	return tx.Commit()
@@ -134,6 +149,7 @@ func (db *DB) Tx(ctx context.Context, fn func(*sql.Tx) error) error {
 // (for example scrubbed PII) do not linger in the -wal file.
 func (db *DB) CheckpointTruncate(ctx context.Context) error {
 	_, err := db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+	chmodDBFiles(db.Path)
 	return err
 }
 

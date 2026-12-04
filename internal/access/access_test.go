@@ -33,15 +33,17 @@ func TestFCrDNS(t *testing.T) {
 			"66.249.66.1": {"crawl-66-249-66-1.googlebot.com."},
 			"6.6.6.6":     {"crawl.googlebot.com.evil.example."},
 			"7.7.7.7":     {"crawl-7.googlebot.com."}, // forward lookup points elsewhere
+			"34.1.2.3":    {"3.2.1.34.bc.googleusercontent.com."},
 		},
 		host: map[string][]string{
-			"crawl-66-249-66-1.googlebot.com": {"66.249.66.1"},
-			"crawl-7.googlebot.com":           {"8.8.8.8"},
+			"crawl-66-249-66-1.googlebot.com":   {"66.249.66.1"},
+			"crawl-7.googlebot.com":             {"8.8.8.8"},
+			"3.2.1.34.bc.googleusercontent.com": {"34.1.2.3"},
 		},
 	}
 	id := NewIdentifier(Options{VerifySearchRDNS: true, Resolver: dns})
 	ua := "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
-	for ip, want := range map[string]Tier{"66.249.66.1": TierSearchVerified, "6.6.6.6": TierSearchSpoofed, "7.7.7.7": TierSearchSpoofed, "1.2.3.4": TierSearchSpoofed} {
+	for ip, want := range map[string]Tier{"66.249.66.1": TierSearchVerified, "6.6.6.6": TierSearchSpoofed, "7.7.7.7": TierSearchSpoofed, "34.1.2.3": TierSearchSpoofed, "1.2.3.4": TierSearchSpoofed} {
 		got := id.Identify(context.Background(), ua, netip.MustParseAddr(ip))
 		if got.Tier != want || got.Class != ClassSearch {
 			t.Errorf("%s: got %+v want tier %s", ip, got, want)

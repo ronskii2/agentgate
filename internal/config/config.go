@@ -361,6 +361,9 @@ func (c *Config) ApplyDefaults() {
 	if g.Mode == "" {
 		g.Mode = ModeFrontProxy
 	}
+	if g.Mode == ModeSidecar && len(g.TrustedProxies) == 0 {
+		g.TrustedProxies = []string{"127.0.0.1/32", "::1/128"}
+	}
 	if g.SidecarListen == "" {
 		g.SidecarListen = "127.0.0.1:8787"
 	}

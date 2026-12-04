@@ -1,11 +1,11 @@
 package commerce
 
 import (
-	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -29,17 +29,6 @@ const (
 	MerchantWebhookPath = "/_agentgate/webhooks/merchant"
 )
 
-// seen records a delivery id and reports whether it was processed before.
-func (c *Core) seen(ctx context.Context, source, id string) bool {
-	res, err := c.DB.ExecContext(ctx, `INSERT OR IGNORE INTO inbound_webhooks (source, delivery_id, received_at) VALUES (?,?,?)`,
-		source, id, store.Now())
-	if err != nil {
-		return false
-	}
-	n, _ := res.RowsAffected()
-	return n == 0
-}
-
 // ServeWooWebhook handles POST /_agentgate/webhooks/woocommerce.
 func (c *Core) ServeWooWebhook(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -60,11 +49,17 @@ func (c *Core) ServeWooWebhook(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	deliveryID := r.Header.Get("X-WC-Webhook-Delivery-ID")
-	if deliveryID != "" && c.seen(r.Context(), "woocommerce", deliveryID) {
+	// Ignore webhooks for non-order resources (e.g. product/coupon deletion) so
+	// deleting product #101 can never cancel order #101.
+	if res := strings.TrimSpace(r.Header.Get("X-WC-Webhook-Resource")); res != "" && !strings.EqualFold(res, "order") {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	if topic := strings.TrimSpace(r.Header.Get("X-WC-Webhook-Topic")); topic != "" && !strings.HasPrefix(strings.ToLower(topic), "order.") {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	deliveryID := r.Header.Get("X-WC-Webhook-Delivery-ID")
 	var o struct {
 		ID      int64  `json:"id"`
 		Status  string `json:"status"`
@@ -81,7 +76,7 @@ func (c *Core) ServeWooWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	minor := MinorUnit(o.Currency)
-	err = c.UpdateOrder(r.Context(), strconv.FormatInt(o.ID, 10), func(ord *Order) (string, bool) {
+	err = c.updateOrderDedup(r.Context(), strconv.FormatInt(o.ID, 10), "woocommerce", deliveryID, func(ord *Order) (string, bool) {
 		return applyUpstream(ord, wooStatus(o.Status), nil, func() (refunds []Tracking) {
 			for _, rf := range o.Refunds {
 				v, err := ParseDecimal(strings.TrimPrefix(rf.Total, "-"), minor)
@@ -92,9 +87,12 @@ func (c *Core) ServeWooWebhook(w http.ResponseWriter, r *http.Request) {
 			return
 		}())
 	})
+	if errors.Is(err, errOrderPending) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	if err != nil {
 		c.Log.Error("commerce: applying WooCommerce order update failed", zap.Int64("order", o.ID), zap.Error(err))
-		_, _ = c.DB.ExecContext(r.Context(), `DELETE FROM inbound_webhooks WHERE source = 'woocommerce' AND delivery_id = ?`, deliveryID)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
@@ -151,8 +149,10 @@ func applyUpstream(o *Order, status string, track *Tracking, refunds []Tracking)
 		}
 	}
 	if status != "" && status != o.Status && o.Status != OrderRefunded {
-		// Delivered/shipped never go back to processing.
-		if !(status == OrderProcessing && (o.Status == OrderShipped || o.Status == OrderDelivered)) &&
+		// Terminal canceled orders never revert to processing/shipped/delivered;
+		// delivered/shipped never go back to processing.
+		if !(o.Status == OrderCanceled && status != OrderRefunded) &&
+			!(status == OrderProcessing && (o.Status == OrderShipped || o.Status == OrderDelivered)) &&
 			!(status == OrderShipped && o.Status == OrderDelivered) {
 			o.Status = status
 			changed = true
@@ -211,11 +211,7 @@ func (c *Core) ServeMerchantWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("unknown status %q", ev.Status)})
 		return
 	}
-	if c.seen(r.Context(), "merchant", ev.EventID) {
-		writeJSON(w, http.StatusOK, map[string]bool{"received": true})
-		return
-	}
-	err = c.UpdateOrder(r.Context(), ev.OrderID, func(o *Order) (string, bool) {
+	err = c.updateOrderDedup(r.Context(), ev.OrderID, "merchant", ev.EventID, func(o *Order) (string, bool) {
 		var tr *Tracking
 		if ev.Tracking != nil {
 			st := OrderShipped
@@ -234,8 +230,11 @@ func (c *Core) ServeMerchantWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		return applyUpstream(o, ev.Status, tr, refunds)
 	})
+	if errors.Is(err, errOrderPending) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "order_pending"})
+		return
+	}
 	if err != nil {
-		_, _ = c.DB.ExecContext(r.Context(), `DELETE FROM inbound_webhooks WHERE source = 'merchant' AND delivery_id = ?`, ev.EventID)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error"})
 		return
 	}

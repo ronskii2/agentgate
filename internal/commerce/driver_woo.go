@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/ronskii2/agentgate/internal/store"
+	"github.com/ronskii2/agentgate/internal/upstream"
 )
 
 // WooCommerce driver (SPEC §5.5, §6; digest stripe-woocommerce.md §3-4).
@@ -34,13 +35,15 @@ import (
 // Authentication: HTTP Basic over https, OAuth 1.0a one-legged (HMAC-SHA256) over
 // plain http (wc3/_authentication.md:160-169, :295-369).
 type wooBackend struct {
-	db        *store.DB
-	base      string // without trailing slash
-	keyEnv    string
-	secretEnv string
-	currency  string // configured store currency (optional)
-	client    *http.Client
-	now       func() time.Time
+	db          *store.DB
+	base        string // without trailing slash
+	host        string // Host header for internal FastCGI loopback
+	bypassToken string // sidecar bypass token
+	keyEnv      string
+	secretEnv   string
+	currency    string // configured store currency (optional)
+	client      *http.Client
+	now         func() time.Time
 }
 
 const (
@@ -76,7 +79,11 @@ func (w *wooBackend) rest(ctx context.Context, method, path string, query url.Va
 	}
 	key, secret := os.Getenv(w.keyEnv), os.Getenv(w.secretEnv)
 	if u.Scheme == "http" {
-		oauthSign(method, u, query, key, secret, w.now())
+		signURL := *u
+		if w.host != "" {
+			signURL.Host = w.host
+		}
+		oauthSign(method, &signURL, query, key, secret, w.now())
 	}
 	u.RawQuery = query.Encode()
 	var body io.Reader
@@ -88,6 +95,9 @@ func (w *wooBackend) rest(ctx context.Context, method, path string, query url.Va
 	if err != nil {
 		return err
 	}
+	if w.host != "" {
+		req.Host = w.host
+	}
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -95,6 +105,7 @@ func (w *wooBackend) rest(ctx context.Context, method, path string, query url.Va
 	if u.Scheme == "https" {
 		req.SetBasicAuth(key, secret)
 	}
+	upstream.Tag(req.Header, 1, w.bypassToken)
 	return w.do(req, out, nil)
 }
 
@@ -244,7 +255,7 @@ func (w *wooBackend) SyncCatalog(ctx context.Context) ([]Offer, error) {
 		return nil, fmt.Errorf("store currency: %w", err)
 	}
 	var out []Offer
-	for page := 1; page <= 200; page++ {
+	for page := 1; page <= 500; page++ {
 		var ps []wooProduct
 		q := url.Values{"per_page": {"100"}, "page": {strconv.Itoa(page)}, "status": {"publish"}}
 		if err := w.rest(ctx, http.MethodGet, "/products", q, nil, &ps); err != nil {
@@ -253,14 +264,19 @@ func (w *wooBackend) SyncCatalog(ctx context.Context) ([]Offer, error) {
 		for _, p := range ps {
 			switch p.Type {
 			case "variable":
-				var vs []wooProduct
-				q := url.Values{"per_page": {"100"}}
-				if err := w.rest(ctx, http.MethodGet, fmt.Sprintf("/products/%d/variations", p.ID), q, nil, &vs); err != nil {
-					return nil, err
-				}
-				for _, v := range vs {
-					if o, ok := w.offer(p, &v, cur, minor); ok {
-						out = append(out, o)
+				for vpage := 1; vpage <= 100; vpage++ {
+					var vs []wooProduct
+					vq := url.Values{"per_page": {"100"}, "page": {strconv.Itoa(vpage)}}
+					if err := w.rest(ctx, http.MethodGet, fmt.Sprintf("/products/%d/variations", p.ID), vq, nil, &vs); err != nil {
+						return nil, err
+					}
+					for _, v := range vs {
+						if o, ok := w.offer(p, &v, cur, minor); ok {
+							out = append(out, o)
+						}
+					}
+					if len(vs) < 100 {
+						break
 					}
 				}
 			case "simple":
@@ -269,7 +285,7 @@ func (w *wooBackend) SyncCatalog(ctx context.Context) ([]Offer, error) {
 				}
 			}
 		}
-		if len(ps) < 100 {
+		if len(ps) < 100 || len(out) >= 50000 {
 			break
 		}
 	}
@@ -414,6 +430,9 @@ func (w *wooBackend) storeCall(ctx context.Context, method, path, token string, 
 	if err != nil {
 		return token, err
 	}
+	if w.host != "" {
+		req.Host = w.host
+	}
 	req.Header.Set("Accept", "application/json")
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -421,6 +440,7 @@ func (w *wooBackend) storeCall(ctx context.Context, method, path, token string, 
 	if token != "" {
 		req.Header.Set("Cart-Token", token)
 	}
+	upstream.Tag(req.Header, 1, w.bypassToken)
 	var hdr http.Header
 	err = w.do(req, out, &hdr)
 	if t := hdr.Get("Cart-Token"); t != "" {
@@ -676,14 +696,21 @@ func (w *wooBackend) CancelOrder(ctx context.Context, _ *Session, id string) err
 	return w.rest(ctx, http.MethodPut, "/orders/"+url.PathEscape(id), nil, map[string]any{"status": "cancelled"}, nil)
 }
 
-// MarkPaid moves the order to processing with the Stripe charge (SPEC §5.5 step 4).
-// set_paid:true also records the payment date and reduces stock
+// MarkPaid moves the order to processing with the Stripe or x402 payment proof
+// (SPEC §5.5 step 4). set_paid:true also records the payment date and reduces stock
 // (wc3/_orders.md:50; SPEC_LOCK_NOTES S7).
 func (w *wooBackend) MarkPaid(ctx context.Context, _ *Session, id, pi, ch string) error {
-	return w.rest(ctx, http.MethodPut, "/orders/"+url.PathEscape(id), nil, map[string]any{
+	payload := map[string]any{
 		"status": "processing", "set_paid": true, "transaction_id": ch,
-		"meta_data": []wooMeta{{Key: "_stripe_intent_id", Value: pi}, {Key: "_stripe_charge_captured", Value: "yes"}},
-	}, nil)
+	}
+	if strings.HasPrefix(pi, "x402:") {
+		payload["payment_method"] = "x402"
+		payload["payment_method_title"] = "x402 (USDC)"
+		payload["meta_data"] = []wooMeta{{Key: "_x402_payment_ref", Value: pi}, {Key: "_x402_tx_hash", Value: ch}}
+	} else {
+		payload["meta_data"] = []wooMeta{{Key: "_stripe_intent_id", Value: pi}, {Key: "_stripe_charge_captured", Value: "yes"}}
+	}
+	return w.rest(ctx, http.MethodPut, "/orders/"+url.PathEscape(id), nil, payload, nil)
 }
 
 func (w *wooBackend) GetOrder(ctx context.Context, id string) (*UpstreamOrder, error) {
@@ -699,5 +726,9 @@ func (w *wooBackend) GetOrder(ctx context.Context, id string) (*UpstreamOrder, e
 	if o.Status == "trash" {
 		return nil, nil
 	}
-	return w.toUpstream(&o, 2), nil
+	cur := o.Currency
+	if cur == "" {
+		cur = w.currency
+	}
+	return w.toUpstream(&o, MinorUnit(cur)), nil
 }

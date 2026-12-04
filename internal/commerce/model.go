@@ -208,6 +208,7 @@ type Session struct {
 	CompletedAt     int64
 	CreatedAt       int64
 	UpdatedAt       int64
+	Version         int64
 
 	// Order is filled for completed sessions.
 	Order *Order

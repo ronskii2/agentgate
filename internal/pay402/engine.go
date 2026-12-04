@@ -13,7 +13,9 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	stdpath "path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -158,31 +160,107 @@ func loadOrCreateKey(path string) ([]byte, error) {
 	return k, nil
 }
 
-// MatchHTTP returns the rule for an HTTP request, or nil. Markdown variants of a paid
-// path (".md" suffix) are matched too, so a paid page cannot be fetched for free as
-// a mirror.
-func (e *Engine) MatchHTTP(method, path string) *Rule {
-	cands := []string{path}
-	if strings.HasSuffix(path, ".md") {
-		base := strings.TrimSuffix(path, ".md")
-		cands = append(cands, base, strings.TrimSuffix(base, "/index"))
-		if strings.HasSuffix(base, "/index") {
-			cands = append(cands, strings.TrimSuffix(base, "index"))
-		}
+// pathCandidates returns canonicalized path variants for rule matching
+// (collapsing "//", "." and "..", plus ".md" mirror base paths with and without
+// a trailing slash).
+func pathCandidates(rawPath string) []string {
+	hadSlash := strings.HasSuffix(rawPath, "/")
+	clean := stdpath.Clean("/" + rawPath)
+	cands := []string{clean}
+	if hadSlash && clean != "/" {
+		cands = append(cands, clean+"/")
 	}
-	for _, r := range e.Rules {
-		if r.MatchPath == "" {
-			continue
-		}
-		for _, p := range cands {
-			if p != "" && globMatch(r.MatchPath, p) {
-				if r.methods[method] {
-					return r
-				}
+	if strings.HasSuffix(clean, ".md") {
+		base := strings.TrimSuffix(clean, ".md")
+		if base == "/index" {
+			cands = append(cands, "/", "/index", "/index/")
+		} else if base != "" {
+			cands = append(cands, base)
+			if base != "/" {
+				cands = append(cands, base+"/")
+			}
+			if strings.HasSuffix(base, "/index") {
+				cands = append(cands, strings.TrimSuffix(base, "/index"), strings.TrimSuffix(base, "index"))
 			}
 		}
 	}
+	return cands
+}
+
+func ruleMatchesPath(r *Rule, cands []string) bool {
+	if r.MatchPath == "" {
+		return false
+	}
+	pat := r.MatchPath
+	exactTrim := ""
+	if !strings.Contains(pat, "*") && strings.HasSuffix(pat, "/") && pat != "/" {
+		exactTrim = strings.TrimSuffix(pat, "/")
+	}
+	for _, p := range cands {
+		if p == "" {
+			continue
+		}
+		if globMatch(pat, p) || (exactTrim != "" && p == exactTrim) {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchHTTP returns the rule for an HTTP request, or nil. The request path is
+// canonicalized (collapsing "//", "." and "..") and Markdown variants (".md"
+// suffix, both with and without a trailing slash) are checked so a paid route
+// cannot be bypassed through path tricks or mirrors.
+func (e *Engine) MatchHTTP(method, rawPath string) *Rule {
+	method = strings.ToUpper(method)
+	cands := pathCandidates(rawPath)
+	for _, r := range e.Rules {
+		if !r.methods[method] {
+			continue
+		}
+		if ruleMatchesPath(r, cands) {
+			return r
+		}
+	}
 	return nil
+}
+
+// AllowedMethodsForPath returns the sorted unique list of HTTP methods allowed
+// across all x402 rules matching rawPath, or nil if no rule matches rawPath.
+// Used to reject unmatched methods (e.g. POST to a GET-only paid route) with
+// 405 Method Not Allowed instead of letting them bypass payment to the origin.
+func (e *Engine) AllowedMethodsForPath(rawPath string) []string {
+	cands := pathCandidates(rawPath)
+	seen := map[string]bool{}
+	for _, r := range e.Rules {
+		if !ruleMatchesPath(r, cands) {
+			continue
+		}
+		for m := range r.methods {
+			seen[m] = true
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for m := range seen {
+		out = append(out, m)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// TooManyAborts reports whether the caller's IP subnet has reached the abort limit.
+func (e *Engine) TooManyAborts(ip netip.Addr) bool {
+	return ip.IsValid() && e.aborts.Count("net|"+access.Subnet(ip).String()) >= AbortLimit
+}
+
+// RecordIPAbort records a malformed or rejected payment attempt for the caller's IP subnet.
+func (e *Engine) RecordIPAbort(ip netip.Addr) {
+	if ip.IsValid() {
+		e.aborts.Add("net|" + access.Subnet(ip).String())
+	}
 }
 
 // MatchTool returns the rule for an MCP tool, or nil.
@@ -293,6 +371,8 @@ func (e *Engine) Begin(ctx context.Context, p *Payment, o Offer, r *Rule, route,
 	}
 	if !vr.IsValid {
 		e.finish(c, StateAborted, "", "verify: "+vr.InvalidReason)
+		e.aborts.Add("payer|" + payerKey)
+		e.RecordIPAbort(ip)
 		c.Release()
 		return nil, &Failure{Status: http.StatusPaymentRequired, Reason: nonEmpty(vr.InvalidReason, "payment_invalid")}
 	}
@@ -478,7 +558,7 @@ func (e *Engine) IssueVoucher(ctx context.Context, receiptID int64, payer, route
 	var vid string
 	err := e.DB.Tx(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
 		if err := tx.QueryRowContext(ctx, `SELECT voucher_id FROM retry_vouchers WHERE receipt_id=?`, receiptID).Scan(&vid); err == nil {
-			_, err := tx.ExecContext(ctx, `UPDATE retry_vouchers SET status='active', expires_at=? WHERE voucher_id=? AND status='active'`, exp, vid)
+			_, err := tx.ExecContext(ctx, `UPDATE retry_vouchers SET status='active', lease_expires_at=0, expires_at=? WHERE voucher_id=? AND status IN ('active', 'redeeming')`, exp, vid)
 			return err
 		}
 		vid = id
@@ -508,41 +588,120 @@ func (e *Engine) parseVoucher(tok string) (string, bool) {
 	return parts[1], hmac.Equal([]byte(want), []byte(strings.TrimSpace(tok)))
 }
 
-// LookupVoucher validates a voucher token for a route and request body.
-func (e *Engine) LookupVoucher(ctx context.Context, tok, route, bodyHash string) (*Voucher, *Failure) {
+// ClaimVoucher atomically validates and claims an active voucher for redemption.
+// While claimed (status = 'redeeming'), concurrent retries and refund requests are
+// rejected until MarkRedeemed or ReleaseVoucher completes.
+func (e *Engine) ClaimVoucher(ctx context.Context, tok, route, bodyHash string) (*Voucher, *Failure) {
 	id, ok := e.parseVoucher(tok)
 	if !ok {
 		return nil, &Failure{Status: http.StatusBadRequest, Reason: "invalid_retry_voucher"}
 	}
 	v := &Voucher{ID: id}
-	var status, state string
-	var exp int64
-	err := e.DB.QueryRowContext(ctx, `SELECT v.receipt_id, v.payer_address, v.route_target, v.req_body_hash, v.status, v.expires_at, r.state
-		FROM retry_vouchers v JOIN payment_receipts r ON r.id = v.receipt_id WHERE v.voucher_id=?`, id).
-		Scan(&v.ReceiptID, &v.Payer, &v.Route, &v.BodyHash, &status, &exp, &state)
+	var fail *Failure
+	now := store.Now()
+	lease := now + int64(e.Cfg.UpstreamTimeout.D().Seconds()) + 30
+	err := e.DB.Tx(ctx, func(tx *sql.Tx) error {
+		var status, state string
+		var exp, leaseExp int64
+		err := tx.QueryRowContext(ctx, `SELECT v.receipt_id, v.payer_address, v.route_target, v.req_body_hash, v.status, v.expires_at, v.lease_expires_at, r.state
+			FROM retry_vouchers v JOIN payment_receipts r ON r.id = v.receipt_id WHERE v.voucher_id=?`, id).
+			Scan(&v.ReceiptID, &v.Payer, &v.Route, &v.BodyHash, &status, &exp, &leaseExp, &state)
+		if err != nil {
+			fail = &Failure{Status: http.StatusBadRequest, Reason: "invalid_retry_voucher"}
+			return nil
+		}
+		switch {
+		case status == "redeeming" && leaseExp > now:
+			fail = &Failure{Status: http.StatusConflict, Reason: "retry_voucher_in_use", RetryAfter: 5}
+			return nil
+		case status != "active" && status != "redeeming":
+			fail = &Failure{Status: http.StatusGone, Reason: "retry_voucher_" + status}
+			return nil
+		case exp <= now:
+			fail = &Failure{Status: http.StatusGone, Reason: "retry_voucher_expired"}
+			return nil
+		case state == StateSettlementPending:
+			fail = &Failure{Status: http.StatusPaymentRequired, Reason: reasonSettlementPending, RetryAfter: 30}
+			return nil
+		case state != StateSettled:
+			fail = &Failure{Status: http.StatusPaymentRequired, Reason: "settlement_failed"}
+			return nil
+		case route != "" && v.Route != route:
+			fail = &Failure{Status: http.StatusConflict, Reason: "retry_voucher_route_mismatch"}
+			return nil
+		case v.BodyHash != bodyHash:
+			fail = &Failure{Status: http.StatusConflict, Reason: "retry_voucher_body_mismatch"}
+			return nil
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE retry_vouchers SET status='redeeming', lease_expires_at=?
+			WHERE voucher_id=? AND (status='active' OR (status='redeeming' AND lease_expires_at <= ?))`, lease, id, now)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			fail = &Failure{Status: http.StatusConflict, Reason: "retry_voucher_in_use", RetryAfter: 5}
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, &Failure{Status: http.StatusBadRequest, Reason: "invalid_retry_voucher"}
+		e.Log.Error("x402: voucher claim failed", zap.Error(err))
+		return nil, &Failure{Status: http.StatusInternalServerError, Reason: "internal_error"}
 	}
-	switch {
-	case status != "active" || exp <= store.Now():
-		return nil, &Failure{Status: http.StatusGone, Reason: "retry_voucher_" + map[bool]string{true: "expired", false: status}[status == "active"]}
-	case state == StateSettlementPending:
-		return nil, &Failure{Status: http.StatusPaymentRequired, Reason: reasonSettlementPending, RetryAfter: 30}
-	case state != StateSettled:
-		return nil, &Failure{Status: http.StatusPaymentRequired, Reason: "settlement_failed"}
-	case route != "" && v.Route != route:
-		return nil, &Failure{Status: http.StatusConflict, Reason: "retry_voucher_route_mismatch"}
-	case v.BodyHash != bodyHash:
-		return nil, &Failure{Status: http.StatusConflict, Reason: "retry_voucher_body_mismatch"}
+	if fail != nil {
+		return nil, fail
 	}
 	return v, nil
 }
 
+// ReleaseVoucher returns a claimed voucher back to active when the upstream failed
+// and the caller may retry or request a refund.
+func (e *Engine) ReleaseVoucher(ctx context.Context, id string) {
+	if _, err := e.DB.ExecContext(context.WithoutCancel(ctx), `UPDATE retry_vouchers SET status='active', lease_expires_at=0 WHERE voucher_id=? AND status='redeeming'`, id); err != nil {
+		e.Log.Error("x402: voucher release failed", zap.Error(err))
+	}
+}
+
 // MarkRedeemed closes a voucher after the upstream answered without a 5xx.
 func (e *Engine) MarkRedeemed(ctx context.Context, id string) {
-	if _, err := e.DB.ExecContext(context.WithoutCancel(ctx), `UPDATE retry_vouchers SET status='redeemed' WHERE voucher_id=? AND status='active'`, id); err != nil {
+	if _, err := e.DB.ExecContext(context.WithoutCancel(ctx), `UPDATE retry_vouchers SET status='redeemed', lease_expires_at=0 WHERE voucher_id=? AND status IN ('active', 'redeeming')`, id); err != nil {
 		e.Log.Error("x402: voucher redeem failed", zap.Error(err))
 	}
+}
+
+// MoveReceiptToRefund records a settled or unconfirmed receipt directly in
+// refund_ledger and closes any open retry voucher for it.
+func (e *Engine) MoveReceiptToRefund(ctx context.Context, receiptID int64, reason string) (int64, error) {
+	var ledgerID int64
+	err := e.DB.Tx(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
+		var network, asset, payer, amount, state string
+		var txHash sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT network, asset, payer_address, amount_atomic, tx_hash, state
+			FROM payment_receipts WHERE id=?`, receiptID).Scan(&network, &asset, &payer, &amount, &txHash, &state)
+		if err != nil {
+			return err
+		}
+		if state != StateSettled && state != StateSettlementPending {
+			return ErrVoucherNotRefundable
+		}
+		now := store.Now()
+		res, err := tx.ExecContext(ctx, `INSERT INTO refund_ledger (receipt_id, network, asset, payer_address, amount_atomic, original_tx, reason, status, created_at)
+			VALUES (?,?,?,?,?,?,?,'refund_due',?) ON CONFLICT(receipt_id) DO NOTHING`, receiptID, network, asset, payer, amount, txHash, reason, now)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE retry_vouchers SET status='moved_to_refund', lease_expires_at=0 WHERE receipt_id=? AND status IN ('active', 'redeeming')`, receiptID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM receipt_payloads WHERE receipt_id=?`, receiptID); err != nil {
+			return err
+		}
+		ledgerID, _ = res.LastInsertId()
+		if n, _ := res.RowsAffected(); n == 0 {
+			_ = tx.QueryRowContext(ctx, `SELECT id FROM refund_ledger WHERE receipt_id=?`, receiptID).Scan(&ledgerID)
+		}
+		return nil
+	})
+	return ledgerID, err
 }
 
 // ErrVoucherNotRefundable is returned when a voucher cannot be moved to the refund ledger.

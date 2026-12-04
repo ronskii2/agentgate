@@ -96,17 +96,67 @@ func (l *Layer) Handle(w http.ResponseWriter, r *http.Request, rest caddyhttp.Ha
 	}
 	rule := e.MatchHTTP(r.Method, r.URL.Path)
 	if rule == nil {
+		if !e.Cfg.DryRun {
+			if allowed := e.AllowedMethodsForPath(r.URL.Path); len(allowed) > 0 {
+				rc.Protocol = "x402"
+				rc.ErrorCode = "method_not_allowed"
+				w.Header().Set("Allow", strings.Join(allowed, ", "))
+				writeJSON(w, http.StatusMethodNotAllowed, map[string]any{
+					"error":   "method_not_allowed",
+					"allowed": allowed,
+				})
+				return true, nil
+			}
+		}
 		return false, nil
 	}
+	cleanPath := gateway.NormalizePath(r.URL.Path)
 	rc.Protocol = "x402"
-	offer := e.Offer(rule, rc.BaseURL+r.URL.Path)
+	offer := e.Offer(rule, rc.BaseURL+cleanPath)
 	if e.Cfg.DryRun {
-		// Shadow mode: nothing is charged; record what the rule would have earned.
+		// Shadow mode: advertise the price header, charge nothing, record shadow telemetry.
 		rc.ShadowUSDMicros = e.USDMicros(rule.AmountAtomic)
+		if enc, err := EncodeHeader(offer.PaymentRequired(PaymentRequiredMessage)); err == nil {
+			w.Header().Set(HeaderPaymentRequired, enc)
+		}
 		return true, rest.ServeHTTP(w, r)
 	}
+	voucher := r.Header.Get(HeaderRetryVoucher)
+	sig := r.Header.Get(HeaderPaymentSignature)
+	if sig == "" {
+		sig = r.Header.Get(HeaderXPayment)
+	}
+	// Payment credentials never reach the origin.
+	for _, h := range []string{HeaderPaymentSignature, HeaderXPayment, HeaderRetryVoucher, HeaderIdempotencyKey} {
+		r.Header.Del(h)
+	}
+	// Check presence and validity of payment credentials before buffering the request body.
+	if voucher == "" && sig == "" {
+		rc.ErrorCode = "payment_required"
+		l.write402(w, offer, "")
+		return true, nil
+	}
 	ip := gateway.ClientIP(r)
-	route := r.Method + " " + r.URL.RequestURI()
+	var p *Payment
+	if voucher == "" {
+		if e.TooManyAborts(ip) {
+			rc.ErrorCode = "too_many_aborted_requests"
+			l.writeFailure(w, &Failure{Status: http.StatusTooManyRequests, Reason: "too_many_aborted_requests", RetryAfter: int(AbortWindow.Seconds())}, offer, nil)
+			return true, nil
+		}
+		var err error
+		p, err = DecodeHeader(sig)
+		if err != nil {
+			e.RecordIPAbort(ip)
+			rc.ErrorCode = reasonInvalidPayload
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": reasonInvalidPayload})
+			return true, nil
+		}
+	}
+	route := r.Method + " " + cleanPath
+	if r.URL.RawQuery != "" {
+		route += "?" + r.URL.RawQuery
+	}
 	var bodyHash string
 	if rule.SettleFirst() && r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
 		body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBody+1))
@@ -122,17 +172,8 @@ func (l *Layer) Handle(w http.ResponseWriter, r *http.Request, rest caddyhttp.Ha
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		r.ContentLength = int64(len(body))
 	}
-	voucher := r.Header.Get(HeaderRetryVoucher)
-	sig := r.Header.Get(HeaderPaymentSignature)
-	if sig == "" {
-		sig = r.Header.Get(HeaderXPayment)
-	}
-	// Payment credentials never reach the origin.
-	for _, h := range []string{HeaderPaymentSignature, HeaderXPayment, HeaderRetryVoucher, HeaderIdempotencyKey} {
-		r.Header.Del(h)
-	}
 	if voucher != "" {
-		v, f := e.LookupVoucher(r.Context(), voucher, route, bodyHash)
+		v, f := e.ClaimVoucher(r.Context(), voucher, route, bodyHash)
 		if f != nil {
 			rc.ErrorCode = f.Reason
 			l.writeFailure(w, f, offer, nil)
@@ -140,17 +181,6 @@ func (l *Layer) Handle(w http.ResponseWriter, r *http.Request, rest caddyhttp.Ha
 		}
 		rc.Payer = v.Payer
 		return true, l.forwardPaid(w, r, rest, v.ReceiptID, v.Payer, "", "", route, bodyHash, v.ID)
-	}
-	if sig == "" {
-		rc.ErrorCode = "payment_required"
-		l.write402(w, offer, "")
-		return true, nil
-	}
-	p, err := DecodeHeader(sig)
-	if err != nil {
-		rc.ErrorCode = reasonInvalidPayload
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": reasonInvalidPayload})
-		return true, nil
 	}
 	rc.Payer = p.Payer()
 	c, f := e.Begin(r.Context(), p, offer, rule, route, bodyHash, ip)

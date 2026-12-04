@@ -74,7 +74,7 @@ func runValidate(args []string, out io.Writer) int {
 // checkSecrets warns about referenced environment variables that are not set.
 func checkSecrets(cfg *config.Config, is *config.Issues) {
 	warnEnv := func(site, field, name string) {
-		if name != "" && os.Getenv(name) == "" {
+		if name != "" && config.IsValidEnvName(name) && os.Getenv(name) == "" {
 			is.Warnings = append(is.Warnings, fmt.Sprintf("site %s: %s names %s, which is not set in this environment", site, field, name))
 		}
 	}
@@ -82,15 +82,22 @@ func checkSecrets(cfg *config.Config, is *config.Issues) {
 		if s.MCP.Enabled {
 			warnEnv(s.ID, "mcp.static_auth_env", s.MCP.StaticAuthEnv)
 		}
+		if s.X402.Enabled {
+			warnEnv(s.ID, "x402.facilitator.auth_header_env", s.X402.Facilitator.AuthHeaderEnv)
+		}
 		if c := s.Commerce; c.Enabled {
 			if c.Driver == config.DriverWooCommerce {
 				warnEnv(s.ID, "commerce.woocommerce.consumer_key_env", c.WooCommerce.ConsumerKeyEnv)
 				warnEnv(s.ID, "commerce.woocommerce.consumer_secret_env", c.WooCommerce.ConsumerSecretEnv)
 				warnEnv(s.ID, "commerce.woocommerce.webhook_secret_env", c.WooCommerce.WebhookSecretEnv)
 			}
+			if c.Driver == config.DriverWebhook {
+				warnEnv(s.ID, "commerce.webhook.secret_env", c.Webhook.SecretEnv)
+			}
 			if c.HasProtocol("acp") {
 				warnEnv(s.ID, "commerce.acp.allowed_keys_env", c.ACP.AllowedKeysEnv)
 				warnEnv(s.ID, "commerce.acp.feed_read_token_env", c.ACP.FeedReadTokenEnv)
+				warnEnv(s.ID, "commerce.acp.webhook_secret_env", c.ACP.WebhookSecretEnv)
 			}
 			if c.Stripe.Enabled {
 				warnEnv(s.ID, "commerce.stripe.restricted_key_env", c.Stripe.RestrictedKeyEnv)

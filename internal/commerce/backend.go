@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"strings"
 )
@@ -141,7 +142,13 @@ func localQuote(ctx context.Context, q execer, s *Session, avail func(o *Offer) 
 		if len(o.Images) > 0 {
 			l.ImageURL = o.Images[0]
 		}
+		if o.PriceMinor < 0 || (l.Quantity > 0 && o.PriceMinor > math.MaxInt64/l.Quantity) {
+			return fmt.Errorf("line total overflow for offer %s", o.OfferID)
+		}
 		l.TotalMinor = o.PriceMinor * l.Quantity
+		if s.Totals.Subtotal > math.MaxInt64-l.TotalMinor {
+			return fmt.Errorf("cart subtotal overflow")
+		}
 		l.TaxMinor = 0
 		l.Available = o.Availability == "in_stock" || o.Availability == "backorder" || o.Availability == "preorder"
 		if a := avail(o); l.Available && a != nil && *a < l.Quantity {

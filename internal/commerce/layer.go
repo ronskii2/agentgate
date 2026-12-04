@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -58,7 +59,13 @@ func newLayer(_ caddy.Context, s *gateway.Site) (gateway.Layer, error) {
 		return nil, fmt.Errorf("site %s: commerce: %w", s.ID, err)
 	}
 	cores.Store(s, c)
-	s.AddWorker(gateway.WorkerStaleLeaseReaper, "commerce", c.Reconcile)
+	s.AddWorker(gateway.WorkerStaleLeaseReaper, "commerce", func(ctx context.Context) error {
+		err := c.Reconcile(ctx)
+		if rerr := c.RetryFailedFulfillments(ctx); err == nil {
+			err = rerr
+		}
+		return err
+	})
 	s.AddWorker(gateway.WorkerSessionVoucherGC, "commerce", c.ExpireSessions)
 	return &Layer{site: s, core: c}, nil
 }
@@ -70,14 +77,20 @@ func NewCore(s *gateway.Site) (*Core, error) {
 	if len(s.Cfg.Domains) > 0 {
 		host = s.Cfg.Domains[0]
 	}
-	c := &Core{SiteID: s.ID, Cfg: cm, DB: s.DB, Log: s.Log.Named("commerce"), BaseURL: "https://" + host}
+	c := &Core{SiteID: s.ID, Cfg: cm, DB: s.DB, Log: s.Log.Named("commerce"), BaseURL: "https://" + host, domains: append([]string(nil), s.Cfg.Domains...)}
 	c.Events = c.Enqueue
 	c.MCPEnabled = s.Cfg.MCP.Enabled && cm.HasProtocol(ProtoMCP)
 	c.X402Digital = s.Cfg.X402.Enabled && c.MCPEnabled
 	switch cm.Driver {
 	case config.DriverWooCommerce:
-		c.Backend = &wooBackend{db: s.DB, base: strings.TrimRight(cm.WooCommerce.BaseURL, "/"), keyEnv: cm.WooCommerce.ConsumerKeyEnv,
-			secretEnv: cm.WooCommerce.ConsumerSecretEnv, currency: cm.Currency, client: &http.Client{Timeout: 30 * time.Second}, now: time.Now}
+		wooBase := strings.TrimRight(cm.WooCommerce.BaseURL, "/")
+		wooHost := ""
+		if s.Cfg.UpstreamFastCGI != "" && s.Upstream != nil && strings.EqualFold(wooBase, s.Upstream.Base.String()) {
+			wooHost = s.Upstream.Host
+		}
+		c.Backend = &wooBackend{db: s.DB, base: wooBase, host: wooHost, bypassToken: s.BypassToken,
+			keyEnv: cm.WooCommerce.ConsumerKeyEnv, secretEnv: cm.WooCommerce.ConsumerSecretEnv,
+			currency: cm.Currency, client: &http.Client{Timeout: 30 * time.Second}, now: time.Now}
 	case "webhook":
 		c.Backend = &webhookBackend{db: s.DB, orderURL: cm.Webhook.OrderURL, catalogURL: cm.Webhook.CatalogURL, secretEnv: cm.Webhook.SecretEnv,
 			client: &http.Client{Timeout: 30 * time.Second}}
@@ -171,7 +184,11 @@ func (c *Core) SyncCatalog(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return ReplaceOffers(ctx, c.DB, offers)
+	n, err := ReplaceOffers(ctx, c.DB, offers)
+	if err == nil {
+		c.invalidateFeedCache()
+	}
+	return n, err
 }
 
 // base returns the public origin last seen on a commerce request, else
@@ -181,6 +198,38 @@ func (c *Core) base() string {
 		return *p
 	}
 	return c.BaseURL
+}
+
+// maybeUpdateBase records the observed public origin only when its host matches a
+// configured site domain (or loopback for local test servers) and never downgrades
+// an https base to http on an unauthenticated request.
+func (c *Core) maybeUpdateBase(raw string) {
+	if raw == "" || raw == c.base() {
+		return
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return
+	}
+	h := strings.ToLower(u.Hostname())
+	allowed := false
+	for _, d := range c.domains {
+		if strings.EqualFold(d, h) {
+			allowed = true
+			break
+		}
+	}
+	isLoopback := h == "127.0.0.1" || h == "localhost" || h == "::1"
+	if !allowed && !isLoopback {
+		return
+	}
+	// Never downgrade a configured non-loopback https site to http (e.g. sidecar
+	// missing X-Forwarded-Proto or spoofed request).
+	if u.Scheme == "http" && !isLoopback {
+		return
+	}
+	b := u.Scheme + "://" + strings.ToLower(u.Host)
+	c.seenBase.Store(&b)
 }
 
 // Handle routes commerce requests.
@@ -204,10 +253,7 @@ func (l *Layer) Handle(w http.ResponseWriter, r *http.Request, _ caddyhttp.Handl
 	if !match() {
 		return false, nil
 	}
-	if rc.BaseURL != "" && rc.BaseURL != c.base() {
-		b := rc.BaseURL
-		c.seenBase.Store(&b)
-	}
+	c.maybeUpdateBase(rc.BaseURL)
 	switch {
 	case p == "/.well-known/acp.json":
 		rc.Protocol = "acp"

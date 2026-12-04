@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"net"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -84,9 +85,11 @@ func newSite(ctx caddy.Context, log *zap.Logger, g *config.Global, sc *config.Si
 		return nil, err
 	}
 	s.Content = content.NewService(db, sc.Content.MaxFullBytes, sc.Content.Title, sc.Content.Description)
+	s.Content.Policy = s.PathPolicy
+	_ = s.Content.Reload(context.Background())
 	s.Syncer = &content.Syncer{
 		DB: db, Upstream: s.Upstream, Domains: sc.Domains, SitemapURL: sc.Content.SitemapURL,
-		MaxPages: sc.Content.MaxPages, Policy: s.pathPolicy, Log: log,
+		MaxPages: sc.Content.MaxPages, Policy: s.PathPolicy, Log: log,
 	}
 	s.Ident = access.NewIdentifier(access.Options{
 		VerifySearchRDNS: sc.Identity.VerifySearchRDNS,
@@ -112,17 +115,51 @@ func newSite(ctx caddy.Context, log *zap.Logger, g *config.Global, sc *config.Si
 	return s, nil
 }
 
+// NormalizePath cleans a URL path for rule matching: collapses duplicate slashes
+// and resolves "." / ".." segments while preserving a single trailing slash on
+// non-root paths.
+func NormalizePath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	hadSlash := strings.HasSuffix(p, "/")
+	c := path.Clean("/" + p)
+	if hadSlash && c != "/" {
+		return c + "/"
+	}
+	return c
+}
+
+// PathPolicy classifies a page path against the site's active exclude and x402 rules.
+func (s *Site) PathPolicy(p string) string { return s.pathPolicy(p) }
+
 // pathPolicy classifies a page path for the content index.
 func (s *Site) pathPolicy(p string) string {
+	clean := NormalizePath(p)
+	trimmed := strings.TrimSuffix(clean, "/")
+	if trimmed == "" {
+		trimmed = "/"
+	}
+	cands := []string{clean}
+	if trimmed != clean {
+		cands = append(cands, trimmed)
+	}
 	for _, pat := range s.Cfg.Content.ExcludePaths {
-		if GlobMatch(pat, p) {
-			return "excluded"
+		for _, c := range cands {
+			if GlobMatch(pat, c) {
+				return "excluded"
+			}
 		}
 	}
 	if s.Cfg.X402.Enabled {
 		for _, r := range s.Cfg.X402.Rules {
-			if r.MatchPath != "" && GlobMatch(r.MatchPath, p) {
-				return "x402"
+			if r.MatchPath == "" {
+				continue
+			}
+			for _, c := range cands {
+				if GlobMatch(r.MatchPath, c) {
+					return "x402"
+				}
 			}
 		}
 	}

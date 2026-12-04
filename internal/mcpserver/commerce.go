@@ -25,6 +25,7 @@ import (
 func (l *Layer) addCommerceTools() {
 	for _, name := range commerce.MCPTools {
 		name := name
+		l.builtins[name] = true
 		l.srv.AddTool(&mcp.Tool{Name: name, Description: commerce.MCPToolDescription(name), InputSchema: commerce.MCPToolSchema(name)},
 			func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 				return l.commerceTool(ctx, name, req)
@@ -45,15 +46,33 @@ func mcpActor(cc *callCtx) commerce.Actor {
 }
 
 // usdToAtomic converts a USD amount in cents to token atomic units.
-func usdToAtomic(cents int64, decimals int) string {
-	v := new(big.Int).Mul(big.NewInt(cents), new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(decimals-2)), nil))
-	return v.String()
+func usdToAtomic(cents int64, decimals int) (string, error) {
+	if cents <= 0 {
+		return "", fmt.Errorf("invalid USD amount %d", cents)
+	}
+	if decimals < 0 {
+		return "", fmt.Errorf("invalid token decimals %d", decimals)
+	}
+	if decimals >= 2 {
+		v := new(big.Int).Mul(big.NewInt(cents), new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(decimals-2)), nil))
+		return v.String(), nil
+	}
+	div := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(2-decimals)), nil)
+	q, r := new(big.Int).QuoRem(big.NewInt(cents), div, new(big.Int))
+	if r.Sign() != 0 || q.Sign() <= 0 {
+		return "", fmt.Errorf("USD amount %d cents cannot be represented accurately with %d token decimals", cents, decimals)
+	}
+	return q.String(), nil
 }
 
-func commerceRule(e *pay402.Engine, s *commerce.Session) (*pay402.Rule, string) {
-	r := &pay402.Rule{X402Rule: config.X402Rule{ID: "commerce:" + s.ID, AmountAtomic: usdToAtomic(s.Totals.Total, e.Token.Decimals),
+func commerceRule(e *pay402.Engine, s *commerce.Session) (*pay402.Rule, string, error) {
+	amt, err := usdToAtomic(s.Totals.Total, e.Token.Decimals)
+	if err != nil {
+		return nil, "", err
+	}
+	r := &pay402.Rule{X402Rule: config.X402Rule{ID: "commerce:" + s.ID, AmountAtomic: amt,
 		SettlementMode: config.SettleFirst, Description: "Order for checkout session " + s.ID, MimeType: "application/json"}}
-	return r, "mcp://tool/complete_checkout_session/" + s.ID
+	return r, "mcp://tool/complete_checkout_session/" + s.ID, nil
 }
 
 func (l *Layer) commerceTool(ctx context.Context, tool string, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -77,34 +96,45 @@ func (l *Layer) commerceTool(ctx context.Context, tool string, req *mcp.CallTool
 	if tool == "complete_checkout_session" && e != nil {
 		meta := map[string]any(req.Params.Meta)
 		if pm, ok := meta[pay402.MetaPayment]; ok {
-			pay = &commerce.PaymentInput{Provider: "x402", X402Settle: func(ctx context.Context, s *commerce.Session) (string, *commerce.Problem) {
-				rule, resource := commerceRule(e, s)
+			pay = &commerce.PaymentInput{Provider: "x402", X402Settle: func(ctx context.Context, s *commerce.Session) (string, int64, *commerce.Problem) {
+				if !core.X402Allowed(s) {
+					return "", 0, &commerce.Problem{Status: 400, Type: "invalid_request", Code: "unsupported",
+						Message: "x402 payment requires USD currency and an eligible order"}
+				}
+				rule, resource, rerr := commerceRule(e, s)
+				if rerr != nil {
+					return "", 0, &commerce.Problem{Status: 400, Type: "invalid_request", Code: "unsupported", Message: rerr.Error()}
+				}
 				offer := e.Offer(rule, resource)
 				required := &commerce.Problem{Status: 402, Type: "invalid_request", Code: "payment_required", Message: "x402 payment required"}
 				raw, _ := json.Marshal(pm)
 				payment, err := pay402.DecodeJSON(raw)
 				if err != nil {
 					payResult = paymentRequired(offer, "invalid_payload", nil)
-					return "", required
+					return "", 0, required
 				}
 				cc.rc.Payer = payment.Payer()
 				ch, f := e.Begin(ctx, payment, offer, rule, "mcp:commerce:"+s.ID, pay402.HashBody([]byte(s.ID)), gateway.ClientIP(cc.r))
 				if f != nil {
 					cc.rc.ErrorCode = f.Reason
 					payResult = paymentRequired(offer, f.Reason, nil)
-					return "", required
+					return "", 0, required
 				}
 				defer ch.Release()
 				sr, f := e.Settle(ctx, ch)
 				if f != nil {
 					cc.rc.ErrorCode = f.Reason
-					payResult = paymentRequired(offer, "Settlement failed: "+f.Reason, f.Settle)
-					return "", required
+					res := paymentRequired(offer, "Settlement failed: "+f.Reason, f.Settle)
+					if f.Voucher != "" {
+						setMeta(res, pay402.MetaRetryVoucher, f.Voucher)
+					}
+					payResult = res
+					return "", ch.ReceiptID, required
 				}
 				cc.rc.RevenueUSDMicros += e.USDMicros(rule.AmountAtomic)
 				cc.rc.Identity.Tier = access.TierX402
 				settled = sr
-				return sr.Transaction, nil
+				return sr.Transaction, ch.ReceiptID, nil
 			}}
 		} else if !args.HasPaymentData() {
 			s, ok, p := core.X402Quote(ctx, actor, args.ID)
@@ -112,7 +142,10 @@ func (l *Layer) commerceTool(ctx context.Context, tool string, req *mcp.CallTool
 				return nil, rpcError(p)
 			}
 			if ok {
-				rule, resource := commerceRule(e, s)
+				rule, resource, rerr := commerceRule(e, s)
+				if rerr != nil {
+					return nil, rpcError(&commerce.Problem{Status: 400, Type: "invalid_request", Code: "unsupported", Message: rerr.Error()})
+				}
 				cc.rc.ErrorCode = "payment_required"
 				return paymentRequired(e.Offer(rule, resource), pay402.PaymentRequiredMessage, nil), nil
 			}

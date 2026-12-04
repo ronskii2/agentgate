@@ -22,7 +22,9 @@ func (d *digitalBackend) LocalStock() bool     { return true }
 func (d *digitalBackend) Orders() OrderBackend { return d }
 
 // SyncCatalog reads the catalog file: a JSON array of offers (the Offer JSON shape).
-func (d *digitalBackend) SyncCatalog(context.Context) ([]Offer, error) {
+// Committed reservations are subtracted from each offer's configured stock_qty so
+// periodic syncs and restarts never restore already-sold digital inventory.
+func (d *digitalBackend) SyncCatalog(ctx context.Context) ([]Offer, error) {
 	b, err := os.ReadFile(d.file)
 	if err != nil {
 		return nil, err
@@ -35,6 +37,19 @@ func (d *digitalBackend) SyncCatalog(context.Context) ([]Offer, error) {
 		offers[i].FulfillmentKind = KindDigital
 		if offers[i].OfferID == "" {
 			return nil, fmt.Errorf("digital catalog %s: entry %d has no offer_id", d.file, i)
+		}
+		if offers[i].StockQty != nil && d.db != nil {
+			var committed int64
+			_ = d.db.QueryRowContext(ctx, `SELECT coalesce(sum(qty), 0) FROM stock_reservations WHERE offer_id = ? AND status = 'committed'`,
+				offers[i].OfferID).Scan(&committed)
+			rem := *offers[i].StockQty - committed
+			if rem < 0 {
+				rem = 0
+			}
+			offers[i].StockQty = &rem
+			if rem == 0 {
+				offers[i].Availability = "out_of_stock"
+			}
 		}
 	}
 	return offers, nil
@@ -73,6 +88,17 @@ func (d *digitalBackend) MarkPaid(context.Context, *Session, string, string, str
 	return nil
 }
 
-func (d *digitalBackend) GetOrder(_ context.Context, id string) (*UpstreamOrder, error) {
-	return &UpstreamOrder{ID: id, Status: "processing"}, nil
+func (d *digitalBackend) GetOrder(ctx context.Context, id string) (*UpstreamOrder, error) {
+	out := &UpstreamOrder{ID: id, Status: "processing"}
+	if d.db != nil {
+		var cur, totalsJSON string
+		if err := d.db.QueryRowContext(ctx, `SELECT currency, totals_json FROM checkout_sessions WHERE upstream_order_id = ?`, id).Scan(&cur, &totalsJSON); err == nil {
+			var t Totals
+			if json.Unmarshal([]byte(totalsJSON), &t) == nil {
+				out.Currency = cur
+				out.TotalMinor = t.Total
+			}
+		}
+	}
+	return out, nil
 }

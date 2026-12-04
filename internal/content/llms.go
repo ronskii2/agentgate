@@ -32,6 +32,12 @@ func (s *Service) entries(ctx context.Context) ([]entry, error) {
 		if err := rows.Scan(&e.path, &e.title, &e.summary, &e.section, &e.canonical, &e.policy, &e.priority); err != nil {
 			return nil, err
 		}
+		if s.Policy != nil {
+			e.policy = s.Policy(e.path)
+			if e.policy == "excluded" {
+				continue
+			}
+		}
 		out = append(out, e)
 	}
 	return out, rows.Err()

@@ -169,7 +169,7 @@ func (c *Core) mcpRun(ctx context.Context, tool string, args *MCPArgs, a Actor, 
 func (c *Core) mcpIdempotent(ctx context.Context, tool string, args *MCPArgs, a Actor, x402 *PaymentInput, key string) (any, *Problem) {
 	scope := ProtoMCP + ":" + a.Hash() + ":" + tool + ":" + args.ID
 	body, _ := json.Marshal(map[string]any{"id": args.ID, "payload": json.RawMessage(nonNull(args.Payload))})
-	replay, err := idemBegin(ctx, c.DB, scope, key, tool, SemanticHash(body))
+	replay, leaseToken, err := idemBegin(ctx, c.DB, scope, key, tool, SemanticHash(body))
 	switch {
 	case err == errIdemConflict:
 		return nil, &Problem{Status: 422, Type: "invalid_request", Code: "idempotency_conflict", Message: "this idempotency_key was used with different arguments"}
@@ -188,15 +188,15 @@ func (c *Core) mcpIdempotent(ctx context.Context, tool string, args *MCPArgs, a 
 	v, p := c.mcpRun(ctx, tool, args, a, x402)
 	if p != nil {
 		if p.Code == "payment_required" {
-			idemAbort(ctx, c.DB, scope, key) // the paid retry reuses the key
+			idemAbort(ctx, c.DB, scope, key, leaseToken) // the paid retry reuses the key
 			return nil, p
 		}
 		b, _ := json.Marshal(acpError{Type: p.Type, Code: p.Code, Message: p.Message, Param: p.Param})
-		idemFinish(detached(ctx), c.DB, scope, key, IdemResponse{Status: p.Status, Body: b})
+		idemFinish(detached(ctx), c.DB, scope, key, leaseToken, IdemResponse{Status: p.Status, Body: b})
 		return nil, p
 	}
 	b, _ := json.Marshal(v)
-	idemFinish(detached(ctx), c.DB, scope, key, IdemResponse{Status: 200, Body: b})
+	idemFinish(detached(ctx), c.DB, scope, key, leaseToken, IdemResponse{Status: 200, Body: b})
 	return v, nil
 }
 

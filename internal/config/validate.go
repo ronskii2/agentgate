@@ -43,13 +43,31 @@ func (is *Issues) Err() error {
 }
 
 var (
-	siteIDRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
-	ruleIDRe   = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
-	atomicRe   = regexp.MustCompile(`^[1-9][0-9]{0,77}$`)
-	currencyRe = regexp.MustCompile(`^[A-Z]{3}$`)
-	countryRe  = regexp.MustCompile(`^[A-Z]{2}$`)
-	envNameRe  = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
+	siteIDRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+	ruleIDRe     = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+	atomicRe     = regexp.MustCompile(`^[1-9][0-9]{0,77}$`)
+	currencyRe   = regexp.MustCompile(`^[A-Z]{3}$`)
+	countryRe    = regexp.MustCompile(`^[A-Z]{2}$`)
+	envNameRe    = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
+	domainRe     = regexp.MustCompile(`^[A-Za-z0-9.\[\]:-]+$`)
+	headerNameRe = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
 )
+
+// IsValidEnvName reports whether name is a valid environment variable identifier.
+func IsValidEnvName(name string) bool { return envNameRe.MatchString(name) }
+
+func checkEnvName(is *Issues, prefix, field, val string) bool {
+	if val == "" {
+		return true
+	}
+	if !envNameRe.MatchString(val) {
+		// Never include val in the error message in case an operator accidentally
+		// pasted a live API key or secret instead of an environment variable name.
+		is.errf("%s: %s must be an environment variable name (matching %s), not a literal secret or value", prefix, field, envNameRe)
+		return false
+	}
+	return true
+}
 
 // Validate checks the whole configuration. Environment-dependent checks (secrets
 // present, key prefixes) are performed when the referenced variables are set.
@@ -74,6 +92,13 @@ func (c *Config) Validate() *Issues {
 	if g.MetricsListen != "" {
 		if _, _, err := net.SplitHostPort(g.MetricsListen); err != nil {
 			is.errf("global.metrics_listen %q is not host:port", g.MetricsListen)
+		}
+	}
+	if g.LogLevel != "" {
+		switch strings.ToLower(g.LogLevel) {
+		case "debug", "info", "warn", "error", "dpanic", "panic", "fatal":
+		default:
+			is.errf("global.log_level %q must be one of debug, info, warn, error, panic, fatal", g.LogLevel)
 		}
 	}
 	for _, p := range g.TrustedProxies {
@@ -102,6 +127,10 @@ func (c *Config) Validate() *Issues {
 			is.errf("%s: domains must not be empty", p)
 		}
 		for _, d := range s.Domains {
+			if d == "" || !domainRe.MatchString(d) {
+				is.errf("%s: domain %q contains invalid characters", p, d)
+				continue
+			}
 			d = strings.ToLower(d)
 			if other, dup := domains[d]; dup {
 				is.errf("%s: domain %q already used by site %s", p, d, other)
@@ -114,6 +143,9 @@ func (c *Config) Validate() *Issues {
 		validateCommerce(is, p, s)
 		validateIdentity(is, p, s)
 		validateX402(is, p, s)
+		if s.Telemetry.WebhookOTLPURL != "" {
+			is.warnf("%s: telemetry.webhook_otlp_url is parsed for forward compatibility but OTLP export is not yet implemented (see docs/PHASES.md D12)", p)
+		}
 	}
 	for _, v := range Validators {
 		v(c, is)
@@ -176,8 +208,12 @@ func validateMCP(is *Issues, p string, s *Site) {
 	if !strings.HasPrefix(m.Path, "/") {
 		is.errf("%s: mcp.path must start with /", p)
 	}
-	if m.StaticAuthEnv != "" && !envNameRe.MatchString(m.StaticAuthEnv) {
-		is.errf("%s: mcp.static_auth_env %q is not a valid environment variable name", p, m.StaticAuthEnv)
+	checkEnvName(is, p, "mcp.static_auth_env", m.StaticAuthEnv)
+	if m.StaticAuthHeader != "" && !headerNameRe.MatchString(m.StaticAuthHeader) {
+		is.errf("%s: mcp.static_auth_header %q is not a valid HTTP header name", p, m.StaticAuthHeader)
+	}
+	if m.StaticAuthEnv != "" && s.X402.Enabled && s.X402.DryRun {
+		is.warnf("%s: x402.dry_run is true with mcp.static_auth_env=%s; the service key is suppressed on unpaid dry-run MCP calls", p, m.StaticAuthEnv)
 	}
 	if m.OpenAPISpec != "" {
 		if _, err := os.Stat(m.OpenAPISpec); err != nil && !strings.HasPrefix(m.OpenAPISpec, "http") {
@@ -243,6 +279,9 @@ func validateCommerce(is *Issues, p string, s *Site) {
 		if w.BaseURL == "" || w.ConsumerKeyEnv == "" || w.ConsumerSecretEnv == "" {
 			is.errf("%s: commerce.woocommerce.base_url, consumer_key_env and consumer_secret_env are required", p)
 		}
+		checkEnvName(is, p, "commerce.woocommerce.consumer_key_env", w.ConsumerKeyEnv)
+		checkEnvName(is, p, "commerce.woocommerce.consumer_secret_env", w.ConsumerSecretEnv)
+		checkEnvName(is, p, "commerce.woocommerce.webhook_secret_env", w.WebhookSecretEnv)
 		if w.WebhookSecretEnv == "" {
 			is.warnf("%s: commerce.woocommerce.webhook_secret_env is empty; order status webhooks will be rejected", p)
 		}
@@ -257,6 +296,7 @@ func validateCommerce(is *Issues, p string, s *Site) {
 		if cm.Webhook.OrderURL == "" || cm.Webhook.SecretEnv == "" {
 			is.errf("%s: commerce.webhook.order_url and secret_env are required for driver webhook", p)
 		}
+		checkEnvName(is, p, "commerce.webhook.secret_env", cm.Webhook.SecretEnv)
 	case DriverDigital:
 		if cm.Digital.CatalogFile == "" {
 			is.errf("%s: commerce.digital.catalog_file is required for driver digital", p)
@@ -271,6 +311,9 @@ func validateCommerce(is *Issues, p string, s *Site) {
 		if cm.ACP.AllowedKeysEnv == "" {
 			is.errf("%s: commerce.acp.allowed_keys_env is required when ACP is enabled (anonymous ACP calls are rejected)", p)
 		}
+		checkEnvName(is, p, "commerce.acp.allowed_keys_env", cm.ACP.AllowedKeysEnv)
+		checkEnvName(is, p, "commerce.acp.feed_read_token_env", cm.ACP.FeedReadTokenEnv)
+		checkEnvName(is, p, "commerce.acp.webhook_secret_env", cm.ACP.WebhookSecretEnv)
 		if !strings.HasPrefix(cm.ACP.FeedExportPath, "/") {
 			is.errf("%s: commerce.acp.feed_export_path must start with /", p)
 		}
@@ -296,8 +339,10 @@ func validateCommerce(is *Issues, p string, s *Site) {
 	if st := cm.Stripe; st.Enabled {
 		if st.RestrictedKeyEnv == "" {
 			is.errf("%s: commerce.stripe.restricted_key_env is required", p)
-		} else if v := os.Getenv(st.RestrictedKeyEnv); v != "" && !strings.HasPrefix(v, "rk_live_") && !strings.HasPrefix(v, "rk_test_") {
-			is.errf("%s: %s must hold a restricted key (rk_live_... or rk_test_...); secret keys sk_* are refused", p, st.RestrictedKeyEnv)
+		} else if checkEnvName(is, p, "commerce.stripe.restricted_key_env", st.RestrictedKeyEnv) {
+			if v := os.Getenv(st.RestrictedKeyEnv); v != "" && !strings.HasPrefix(v, "rk_live_") && !strings.HasPrefix(v, "rk_test_") {
+				is.errf("%s: %s must hold a restricted key (rk_live_... or rk_test_...); secret keys sk_* are refused", p, st.RestrictedKeyEnv)
+			}
 		}
 		if st.APIVersionHeader == "" {
 			is.errf("%s: commerce.stripe.api_version_header is required (pinned Stripe API version)", p)
@@ -359,6 +404,9 @@ func validateX402(is *Issues, p string, s *Site) {
 			is.errf("%s: x402.pay_to %s is a known placeholder/example address; payments would be lost", p, x.PayTo)
 		}
 	}
+	checkEnvName(is, p, "x402.facilitator.auth_header_env", x.Facilitator.AuthHeaderEnv)
+	checkEnvName(is, p, "x402.facilitator.api_key_id_env", x.Facilitator.APIKeyIDEnv)
+	checkEnvName(is, p, "x402.facilitator.api_key_secret_env", x.Facilitator.APIKeySecretEnv)
 	switch x.Facilitator.Driver {
 	case "x402_testnet":
 		if !tok.Testnet && x.Preset != "custom" {

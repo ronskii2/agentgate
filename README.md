@@ -26,12 +26,21 @@ journaled so a crash never loses money or orders.
 
 ## Install
 
+Build from source (Go 1.26.10+):
+
 ```sh
+git clone https://github.com/ronskii2/agentgate.git
+cd agentgate
+make build   # produces CGO-free static binary at bin/agentgate
+```
+
+Prebuilt releases (published via `.github/workflows/release.yml` on tagged `v*` releases):
+
+```sh
+# Homebrew (once a release tag is published to ronskii2/homebrew-tap):
 brew install ronskii2/tap/agentgate
-# or
+# Distroless multi-arch OCI image (once a release tag is published):
 docker pull ghcr.io/ronskii2/agentgate:latest
-# or, from source (Go 1.26.10+):
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o agentgate ./cmd/agentgate
 ```
 
 ## Quick start

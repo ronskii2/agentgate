@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"path/filepath"
 	"sort"
@@ -65,6 +66,7 @@ var SensitiveRequestHeaders = []string{
 	"Payment-Signature", "X-Payment", "Signature", "Signature-Input",
 	"Agentgate-Retry-Voucher", "X-Wc-Webhook-Signature", "Stripe-Signature",
 	"Merchant-Signature", "Agentgate-Signature", "X-Api-Key", "Cart-Token",
+	"X-Agentgate-Internal-Bypass",
 }
 
 // SensitiveResponseHeaders are removed from access logs.
@@ -104,17 +106,21 @@ func Caddyfile(cfg *config.Config) string {
 	b.WriteString("{\n")
 	if g.AdminSocket != "" {
 		fmt.Fprintf(&b, "\tadmin %s\n", q(g.AdminSocket))
+	} else {
+		// Never expose Caddy's default unauthenticated tcp/localhost:2019 admin API.
+		b.WriteString("\tadmin off\n")
 	}
 	fmt.Fprintf(&b, "\tstorage file_system %s\n", q(strings.TrimRight(g.DataDir, "/")+"/caddy"))
 	if g.Mode == config.ModeSidecar {
 		b.WriteString("\tauto_https off\n")
 	}
 	if g.LogLevel != "" {
-		fmt.Fprintf(&b, "\tlog {\n\t\tlevel %s\n\t}\n", strings.ToUpper(g.LogLevel))
+		fmt.Fprintf(&b, "\tlog {\n\t\tlevel %s\n\t}\n", q(strings.ToUpper(g.LogLevel)))
 	}
 	b.WriteString("\tservers {\n")
 	if len(g.TrustedProxies) > 0 {
 		fmt.Fprintf(&b, "\t\ttrusted_proxies static %s\n", strings.Join(g.TrustedProxies, " "))
+		b.WriteString("\t\ttrusted_proxies_strict\n")
 		b.WriteString("\t\tclient_ip_headers X-Forwarded-For X-Real-IP\n")
 	}
 	b.WriteString("\t}\n")
@@ -171,13 +177,18 @@ func writeSite(b *strings.Builder, cfg *config.Config, s *config.Site) {
 	}
 	// Access log with credentials, payment proofs and cookies removed.
 	b.WriteString("\tlog {\n\t\tformat filter {\n\t\t\twrap json\n\t\t\tfields {\n")
+	seenHdr := map[string]bool{}
 	for _, h := range SensitiveRequestHeaders {
+		seenHdr[strings.ToLower(h)] = true
 		fmt.Fprintf(b, "\t\t\t\trequest>headers>%s delete\n", h)
+	}
+	if ch := strings.TrimSpace(s.MCP.StaticAuthHeader); ch != "" && !seenHdr[strings.ToLower(ch)] {
+		fmt.Fprintf(b, "\t\t\t\trequest>headers>%s delete\n", q(http.CanonicalHeaderKey(ch)))
 	}
 	for _, h := range SensitiveResponseHeaders {
 		fmt.Fprintf(b, "\t\t\t\tresp_headers>%s delete\n", h)
 	}
-	b.WriteString("\t\t\t\trequest>uri query {\n\t\t\t\t\treplace token REDACTED\n\t\t\t\t\treplace access_token REDACTED\n\t\t\t\t\treplace oauth_signature REDACTED\n\t\t\t\t\treplace oauth_consumer_key REDACTED\n\t\t\t\t}\n")
+	b.WriteString("\t\t\t\trequest>uri query {\n\t\t\t\t\treplace token REDACTED\n\t\t\t\t\treplace access_token REDACTED\n\t\t\t\t\treplace oauth_signature REDACTED\n\t\t\t\t\treplace oauth_consumer_key REDACTED\n\t\t\t\t\treplace consumer_key REDACTED\n\t\t\t\t\treplace consumer_secret REDACTED\n\t\t\t\t}\n")
 	b.WriteString("\t\t\t}\n\t\t}\n\t}\n")
 	b.WriteString("\troute {\n")
 	fmt.Fprintf(b, "\t\tagentgate_site %s\n", s.ID)
@@ -186,10 +197,14 @@ func writeSite(b *strings.Builder, cfg *config.Config, s *config.Site) {
 }
 
 // writeOrigin emits the handlers that reach the origin: reverse_proxy for HTTP
-// upstreams, or root + php_fastcgi + file_server for direct PHP-FPM.
+// upstreams, or root + dotfile protection + php_fastcgi + file_server for direct PHP-FPM.
 func writeOrigin(b *strings.Builder, s *config.Site, indent string) {
 	if s.UpstreamFastCGI != "" {
 		fmt.Fprintf(b, "%sroot * %s\n", indent, q(s.DocumentRoot))
+		// Block direct access to dotfiles (.env, .git, .user.ini, .htaccess) while
+		// leaving /.well-known/* intact.
+		fmt.Fprintf(b, "%s@dotfiles {\n%s\tpath */.* .*\n%s\tnot path /.well-known/*\n%s}\n", indent, indent, indent, indent)
+		fmt.Fprintf(b, "%srespond @dotfiles 404\n", indent)
 		fmt.Fprintf(b, "%sphp_fastcgi %s\n", indent, q(s.UpstreamFastCGI))
 		fmt.Fprintf(b, "%sfile_server\n", indent)
 		return
@@ -203,9 +218,9 @@ func writeOrigin(b *strings.Builder, s *config.Site, indent string) {
 	}
 }
 
-// q quotes a Caddyfile token when needed.
+// q quotes a Caddyfile token when needed (including newlines and backticks).
 func q(s string) string {
-	if s == "" || strings.ContainsAny(s, " \t\"{}#") {
+	if s == "" || strings.ContainsAny(s, " \t\r\n\"{}#`") {
 		return fmt.Sprintf("%q", s)
 	}
 	return s

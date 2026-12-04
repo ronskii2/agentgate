@@ -50,7 +50,7 @@ type searchBot struct {
 
 // Search engines verified by forward-confirmed reverse DNS (SPEC §5.1.4).
 var searchBots = []searchBot{
-	{"Googlebot", []string{".googlebot.com", ".google.com", ".googleusercontent.com"}},
+	{"Googlebot", []string{".googlebot.com", ".google.com"}},
 	{"Bingbot", []string{".search.msn.com"}},
 	{"Applebot", []string{".applebot.apple.com"}},
 	{"DuckDuckBot", []string{".duckduckgo.com"}},

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/ronskii2/agentgate/internal/access"
 	"github.com/ronskii2/agentgate/internal/gateway"
 )
 
@@ -386,6 +387,7 @@ type ucpEvent struct {
 	TrackingNumber string       `json:"tracking_number,omitempty"`
 	TrackingURL    string       `json:"tracking_url,omitempty"`
 	Carrier        string       `json:"carrier,omitempty"`
+	Description    string       `json:"description,omitempty"`
 }
 
 type ucpAdjustment struct {
@@ -461,6 +463,20 @@ func (c *Core) UCPOrder(s *Session, o *Order) *ucpOrder {
 	}
 	out.Fulfillment.Events = append(out.Fulfillment.Events, ucpEvent{ID: "evt_" + o.OrderID + "_processing", OccurredAt: rfc3339(o.CreatedAt),
 		Type: "processing", LineItems: nonEmptyRefs(refs)})
+	if s != nil && o.Status != OrderCanceled && o.Status != OrderRefunded {
+		for _, l := range s.Lines {
+			if l.Kind != KindDigital {
+				continue
+			}
+			if u := c.deliveryURL(o, l.OfferID); u != "" {
+				out.Fulfillment.Events = append(out.Fulfillment.Events, ucpEvent{
+					ID: "evt_" + o.OrderID + "_digital_" + l.ID, OccurredAt: rfc3339(o.CreatedAt),
+					Type: "delivered", LineItems: []ucpLineRef{{ID: l.ID, Quantity: l.Quantity}},
+					TrackingURL: u, Description: "Digital delivery",
+				})
+			}
+		}
+	}
 	var refunded int64
 	for i, t := range o.Tracking {
 		if t.Kind == "refund" {
@@ -756,7 +772,10 @@ func (c *Core) ucpActor(r *http.Request, rc *gateway.ReqCtx, body []byte) (Actor
 		if !ok {
 			return a, &ucpFailure{400, "invalid_profile_url", "the UCP-Agent header must carry profile=\"https://...\""}
 		}
-		a.ID, a.UCPAgent = agent, agent
+		// Never trust an unsigned UCP-Agent header for open-session quotas (a spoofed
+		// header could otherwise exhaust another platform's session limit).
+		a.ID = "net:" + access.Subnet(gateway.ClientIP(r)).String()
+		a.UCPAgent = agent
 		return a, nil
 	}
 	if c.UCPAuth == nil {

@@ -87,7 +87,7 @@ func RewriteCaddyArgs(args []string) []string {
 		return args
 	}
 	switch args[1] {
-	case "run", "start", "reload", "adapt":
+	case "run", "start", "stop", "reload", "adapt":
 	default:
 		return args
 	}

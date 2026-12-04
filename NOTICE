@@ -1,0 +1,32 @@
+AgentGate
+Copyright 2026 AgentGate Contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product incorporates or implements specifications and libraries from the following
+third-party projects:
+
+1. Caddy v2 (https://github.com/caddyserver/caddy)
+   Licensed under the Apache License, Version 2.0.
+
+2. Agentic Commerce Protocol (ACP) (https://github.com/agentic-commerce-protocol/agentic-commerce-protocol)
+   Specification and JSON Schemas licensed under the Apache License, Version 2.0.
+
+3. Universal Commerce Protocol (UCP) (https://github.com/Universal-Commerce-Protocol/ucp)
+   Specification and JSON Schemas licensed under the Apache License, Version 2.0.
+
+4. x402 Protocol and Go SDK (https://github.com/coinbase/x402, https://github.com/x402-foundation/x402)
+   Specification and Go reference implementation licensed under the Apache License, Version 2.0.
+
+5. Model Context Protocol Go SDK (https://github.com/modelcontextprotocol/go-sdk)
+   Licensed under the MIT License.
+
+6. IETF RFC 9421 (HTTP Message Signatures) and draft-meunier-web-bot-auth-*
+   IETF Trust Legal Provisions (BSD-3-Clause for code components).
+
+Note on frozen conformance test data (`testdata/specs/upstream/`):
+The `testdata/specs/upstream/` directory contains pinned upstream reference material
+recorded in `testdata/specs/MANIFEST.lock.json` for offline protocol conformance testing.
+Documentation snapshots from Stripe (`upstream/stripe/`) and WooCommerce
+(`upstream/woocommerce-rest-v3/`, `upstream/woocommerce-store-api/`) remain subject to
+their respective owners' terms and are not relicensed under Apache-2.0.

@@ -115,9 +115,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	// Loop breaker (SPEC §3.2): read the hop counter before scrubbing.
 	hop, _ := strconv.Atoi(strings.TrimSpace(r.Header.Get(upstream.HeaderHop)))
 	if hop >= upstream.MaxHop {
-		s.Log.Error("proxy loop detected: AgentGate received its own upstream request back",
-			zap.Int("hop", hop), zap.String("path", r.URL.Path), zap.String("host", r.Host),
-			zap.String("fix", loopFix(s)))
+		genuine := strings.Contains(strings.ToLower(r.Header.Get("Via")), "agentgate") ||
+			(s.BypassToken != "" && r.Header.Get(upstream.HeaderBypass) == s.BypassToken)
+		if genuine {
+			s.Log.Error("proxy loop detected: AgentGate received its own upstream request back",
+				zap.Int("hop", hop), zap.String("path", r.URL.Path), zap.String("host", r.Host),
+				zap.String("fix", loopFix(s)))
+		} else {
+			s.Log.Warn("request rejected by loop breaker: client sent X-AgentGate-Hop >= max without AgentGate Via/bypass",
+				zap.Int("hop", hop), zap.String("path", r.URL.Path), zap.String("host", r.Host))
+		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusLoopDetected)
 		fmt.Fprintln(w, "508 Loop Detected: the origin routed AgentGate's upstream request back to AgentGate. See the AgentGate log for the fix.")
@@ -182,7 +189,7 @@ func (h *Handler) serveContent(w http.ResponseWriter, r *http.Request, next cadd
 	cs := s.Content
 	isRead := r.Method == http.MethodGet || r.Method == http.MethodHead
 	if s.Cfg.Content.Enabled && isRead {
-		p := r.URL.Path
+		p := NormalizePath(r.URL.Path)
 		switch {
 		case content.IsLLMSPath(p):
 			rc.Protocol = "llms"
@@ -207,8 +214,11 @@ func (h *Handler) serveContent(w http.ResponseWriter, r *http.Request, next cadd
 			return nil
 		}
 	}
-	if s.Cfg.Content.Enabled && isRead && cs.Indexed(r.URL.Path) && s.Global.Mode == config.ModeFrontProxy {
-		w.Header().Add("Link", fmt.Sprintf("<%s>; rel=\"alternate\"; type=\"text/markdown\"", content.MirrorPath(r.URL.Path)))
+	if s.Cfg.Content.Enabled && isRead && cs.Indexed(NormalizePath(r.URL.Path)) {
+		w.Header().Add("Vary", "Accept")
+		if s.Global.Mode == config.ModeFrontProxy {
+			w.Header().Add("Link", fmt.Sprintf("<%s>; rel=\"alternate\"; type=\"text/markdown\"", content.MirrorPath(NormalizePath(r.URL.Path))))
+		}
 	}
 	if rc.Protocol == "" {
 		rc.Protocol = "html_pass"
@@ -221,6 +231,22 @@ func (h *Handler) writeMD(w http.ResponseWriter, r *http.Request, rc *ReqCtx, pa
 	if err != nil {
 		http.Error(w, "not found", http.StatusNotFound)
 		return nil
+	}
+	livePolicy := h.site.pathPolicy(res.Path)
+	if res.Policy == "excluded" || livePolicy == "excluded" {
+		http.Error(w, "not found", http.StatusNotFound)
+		return nil
+	}
+	// Defense in depth: never serve an x402-protected Markdown mirror unless the
+	// x402 layer already verified/authorized (or dry-ran) this request.
+	if (res.Policy == "x402" || livePolicy == "x402") && rc.Protocol != "x402" {
+		rc.ErrorCode = "payment_required"
+		w.Header().Set("Cache-Control", "no-store")
+		http.Error(w, "payment required", http.StatusPaymentRequired)
+		return nil
+	}
+	if livePolicy == "x402" {
+		res.Policy = "x402"
 	}
 	rc.Protocol = "markdown"
 	rc.EstimatedTokens = res.Tokens
@@ -283,7 +309,13 @@ func baseURL(r *http.Request) string {
 			scheme = p
 		}
 	}
-	return scheme + "://" + r.Host
+	host := strings.ToLower(strings.TrimSpace(r.Host))
+	if scheme == "https" {
+		host = strings.TrimSuffix(host, ":443")
+	} else {
+		host = strings.TrimSuffix(host, ":80")
+	}
+	return scheme + "://" + host
 }
 
 // ClientIP is exported for layers.

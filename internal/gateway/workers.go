@@ -101,6 +101,14 @@ func (s *Site) PIIRetention() time.Duration {
 func (s *Site) scrubPII(ctx context.Context) error {
 	now := store.Now()
 	cutoff := now - int64(s.PIIRetention()/time.Second)
+	retentionDays := s.Cfg.Telemetry.RetentionDays
+	if retentionDays <= 0 {
+		retentionDays = 30
+	}
+	if retentionDays < 7 {
+		retentionDays = 7
+	}
+	retentionCutoff := now - int64(retentionDays)*86400
 	err := s.DB.Tx(ctx, func(tx *sql.Tx) error {
 		stmts := []struct {
 			q    string
@@ -109,15 +117,40 @@ func (s *Site) scrubPII(ctx context.Context) error {
 			{`UPDATE checkout_sessions SET buyer_json = CASE WHEN buyer_json IS NULL THEN NULL ELSE ? END,
 				shipping_address_json = CASE WHEN shipping_address_json IS NULL THEN NULL ELSE ? END,
 				messages_json = '[]', upstream_cart_token = NULL, spt_token = NULL, pii_redacted = 1, updated_at = ?
-				WHERE pii_redacted = 0 AND internal_state IN ('completed', 'canceled') AND updated_at < ?`,
-				[]any{jsonString(Redacted), jsonString(Redacted), now, cutoff}},
-			{`UPDATE webhook_outbox SET payload_json = ?, pii_redacted = 1
-				WHERE pii_redacted = 0 AND status IN ('delivered', 'dead_letter') AND coalesce(delivered_at, created_at) < ?`,
-				[]any{jsonString(Redacted), cutoff}},
+				WHERE pii_redacted = 0 AND (
+					(internal_state IN ('completed', 'canceled') AND updated_at < ?)
+					OR (internal_state = 'escalated' AND payment_intent_id IS NULL AND expires_at < ?)
+				)`,
+				[]any{jsonString(Redacted), jsonString(Redacted), now, cutoff, cutoff}},
+			{`UPDATE webhook_outbox SET status = CASE WHEN status = 'pending' THEN 'dead_letter' ELSE status END,
+				payload_json = ?, pii_redacted = 1
+				WHERE pii_redacted = 0 AND (
+					(status IN ('delivered', 'dead_letter') AND coalesce(delivered_at, created_at) < ?)
+					OR (status = 'pending' AND created_at < ?)
+				)`,
+				[]any{jsonString(Redacted), cutoff, cutoff}},
 			{`UPDATE failed_fulfillments SET payload_json = ?, pii_redacted = 1
-				WHERE pii_redacted = 0 AND resolved = 1 AND coalesce(resolved_at, created_at) < ?`,
-				[]any{jsonString(Redacted), cutoff}},
+				WHERE pii_redacted = 0 AND (
+					(resolved = 1 AND coalesce(resolved_at, created_at) < ?)
+					OR (created_at < ?)
+				)`,
+				[]any{jsonString(Redacted), cutoff, cutoff}},
 			{`DELETE FROM idempotency_keys WHERE expires_at < ?`, []any{now}},
+			// Retention pruning for closed, PII-redacted operational tables so SQLite
+			// does not grow without bound over long uptimes.
+			{`DELETE FROM receipt_payloads WHERE receipt_id IN (
+				SELECT id FROM payment_receipts WHERE state IN ('aborted', 'failed_settle') AND updated_at < ?
+			)`, []any{retentionCutoff}},
+			{`DELETE FROM payment_receipts WHERE state IN ('aborted', 'failed_settle') AND updated_at < ?
+				AND id NOT IN (SELECT receipt_id FROM retry_vouchers)
+				AND id NOT IN (SELECT receipt_id FROM refund_ledger)
+				AND id NOT IN (SELECT receipt_id FROM receipt_payloads)`, []any{retentionCutoff}},
+			{`DELETE FROM inbound_webhooks WHERE received_at < ?`, []any{retentionCutoff}},
+			{`DELETE FROM webhook_outbox WHERE status IN ('delivered', 'dead_letter') AND pii_redacted = 1
+				AND coalesce(delivered_at, created_at) < ?`, []any{retentionCutoff}},
+			{`DELETE FROM checkout_sessions WHERE internal_state = 'canceled' AND pii_redacted = 1 AND updated_at < ?
+				AND id NOT IN (SELECT checkout_session_id FROM orders WHERE checkout_session_id IS NOT NULL)
+				AND id NOT IN (SELECT checkout_session_id FROM failed_fulfillments WHERE resolved = 0)`, []any{retentionCutoff}},
 		}
 		for _, st := range stmts {
 			if _, err := tx.ExecContext(ctx, st.q, st.args...); err != nil {

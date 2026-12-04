@@ -59,6 +59,10 @@ func adminEndpoint(cfg *config.Config) (*http.Client, string) {
 		addr = "localhost:2019"
 	}
 	if p, ok := strings.CutPrefix(addr, "unix/"); ok {
+		// Strip optional Caddy socket permission suffix (e.g. unix//run/agentgate.sock|0600).
+		if i := strings.IndexByte(p, '|'); i >= 0 {
+			p = p[:i]
+		}
 		tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", p)
 		}}

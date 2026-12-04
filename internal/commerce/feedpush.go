@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -82,7 +83,7 @@ func (f *FeedPush) Push(ctx context.Context, products any) (*FeedPushResult, err
 			ID       string `json:"id"`
 			Accepted bool   `json:"accepted"`
 		}
-		path := base + "/feeds/" + res.FeedID + "/products"
+		path := base + "/feeds/" + url.PathEscape(res.FeedID) + "/products"
 		if err := f.call(ctx, http.MethodPatch, path, map[string]any{"products": list[i:end]}, http.StatusOK, &ack); err != nil {
 			return res, fmt.Errorf("upsert products %d-%d: %w", i+1, end, err)
 		}
@@ -103,6 +104,7 @@ func (f *FeedPush) call(ctx context.Context, method, url string, in any, want in
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("API-Version", ACPVersion)
 	if f.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+f.Token)
 	}

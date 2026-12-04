@@ -187,6 +187,7 @@ Legend: `[ ]` not started · `[~]` in progress · `[x]` done with evidence · `[
 | D9 | `acp.webhook_url` / `ucp.webhook_url` may be `http://` on a loopback host; configured receivers bypass `netguard`, platform-supplied ones do not | Local receivers and tests; the operator chose the URL (SPEC_LOCK_NOTES C6) | Phase 3 (done) |
 | D10 | UCP checkout/order reads also require signatures; UCP `not_found` is a 200 `error_response` | Stricter than the UCP SHOULD; error model of the frozen source (SPEC_LOCK_NOTES U2, C1) | Phase 3 (done) |
 | D11 | `make conformance-live` also requires `WOO_TEST_BASE_URL`, `WOO_TEST_CONSUMER_KEY`, `WOO_TEST_CONSUMER_SECRET`; a skipped live test fails the gate (exit 2) | SPEC §8.2.2 needs a WooCommerce test store for the Woo+Stripe check; the three listed vars cannot reach one | Phase 4 |
+| D12 | `telemetry.webhook_otlp_url` is parsed and accepted for forward compatibility with SPEC §6, with a validation warning when set | OTLP push export is deferred past v1.0; local SQLite telemetry (`agent_events`) and Prometheus `/metrics` cover v1.0 observability | Post-v1.0 |
 
 ## Phase log
 

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -40,7 +41,11 @@ type Core struct {
 	Events EventFunc
 
 	seenBase      atomic.Pointer[string]
+	domains       []string
 	webhookClient *http.Client
+
+	feedMu    sync.Mutex
+	feedCache *cachedFeed
 
 	quoteMu sync.Mutex // serializes WooCommerce cart quotes per site
 }
@@ -92,8 +97,8 @@ type PaymentInput struct {
 	SPTToken string
 	Buyer    *Buyer
 	// X402Settle settles an x402 payment for the session total after the pending
-	// order passed the total check. It returns the transaction reference.
-	X402Settle func(ctx context.Context, s *Session) (string, *Problem)
+	// order passed the total check. It returns the transaction reference and receipt id.
+	X402Settle func(ctx context.Context, s *Session) (string, int64, *Problem)
 }
 
 const (
@@ -148,6 +153,7 @@ func (c *Core) apply(ctx context.Context, s *Session, in SessionInput) *Problem 
 		}
 		var lines []Line
 		idx := map[string]int{}
+		dynamicCatalog := c.Cfg.Driver == "webhook" && c.Cfg.Webhook.CatalogURL == ""
 		for i, li := range in.Lines {
 			if li.Quantity < 1 || li.Quantity > maxQuantity {
 				return badRequest("invalid", "quantity must be between 1 and 10000", fmt.Sprintf("$.line_items[%d].quantity", i))
@@ -156,16 +162,23 @@ func (c *Core) apply(ctx context.Context, s *Session, in SessionInput) *Problem 
 			if err != nil {
 				return internalError("catalog unavailable")
 			}
-			if o == nil {
+			if o == nil && !dynamicCatalog {
 				return &Problem{Status: 400, Type: "invalid_request", Code: "invalid_item_id",
 					Message: fmt.Sprintf("unknown item id %q", li.OfferID), Param: fmt.Sprintf("$.line_items[%d].id", i)}
 			}
 			if j, ok := idx[li.OfferID]; ok {
+				if lines[j].Quantity+li.Quantity > maxQuantity {
+					return badRequest("invalid", "total quantity per item must not exceed 10000", fmt.Sprintf("$.line_items[%d].quantity", i))
+				}
 				lines[j].Quantity += li.Quantity
 				continue
 			}
 			idx[li.OfferID] = len(lines)
-			lines = append(lines, Line{ID: "li_" + o.OfferID, OfferID: o.OfferID, Title: o.Title, Quantity: li.Quantity, Kind: o.FulfillmentKind})
+			if o == nil {
+				lines = append(lines, Line{ID: "li_" + li.OfferID, OfferID: li.OfferID, Title: li.OfferID, Quantity: li.Quantity, Kind: KindPhysical})
+			} else {
+				lines = append(lines, Line{ID: "li_" + o.OfferID, OfferID: o.OfferID, Title: o.Title, Quantity: li.Quantity, Kind: o.FulfillmentKind})
+			}
 		}
 		s.Lines = lines
 	}
@@ -209,7 +222,7 @@ func (c *Core) refresh(ctx context.Context, s *Session) *Problem {
 		}
 	}
 	s.ExpiresAt = store.Now() + c.idleTTL()
-	c.evaluate(s)
+	c.evaluate(c.DB, s)
 	err := c.DB.Tx(ctx, func(tx *sql.Tx) error {
 		if !c.Backend.LocalStock() {
 			return saveSession(ctx, tx, s)
@@ -221,10 +234,13 @@ func (c *Core) refresh(ctx context.Context, s *Session) *Problem {
 		if err := reserve(ctx, tx, s); err != nil {
 			return err
 		}
-		c.evaluate(s)
+		c.evaluate(tx, s)
 		return saveSession(ctx, tx, s)
 	})
 	if err != nil {
+		if errors.Is(err, errSessionConflict) {
+			return &Problem{Status: 409, Type: "invalid_request", Code: "conflict", Message: "the checkout session was modified concurrently; retry", RetryAfter: 2}
+		}
 		c.Log.Warn("commerce: save session failed", zap.Error(err))
 		return internalError("session store unavailable")
 	}
@@ -284,7 +300,7 @@ func releaseReservations(ctx context.Context, q execer, sessionID, to string) er
 
 // evaluate sets the state from the session contents: ready when every line can be
 // bought and the data needed to place the order is present.
-func (c *Core) evaluate(s *Session) {
+func (c *Core) evaluate(q execer, s *Session) {
 	if s.State != StateIncomplete && s.State != StateReady && s.State != StateEscalated {
 		return
 	}
@@ -323,14 +339,14 @@ func (c *Core) evaluate(s *Session) {
 		s.State = StateReady
 	}
 	if s.ContinueURL == "" || s.State != StateEscalated {
-		s.ContinueURL = c.handoffURL(s)
+		s.ContinueURL = c.handoffURL(q, s)
 	}
 }
 
 // handoffURL is the page where a buyer can continue in a browser.
-func (c *Core) handoffURL(s *Session) string {
+func (c *Core) handoffURL(q execer, s *Session) string {
 	for _, l := range s.Lines {
-		if o, _ := loadOffer(context.Background(), c.DB, l.OfferID); o != nil {
+		if o, _ := loadOffer(context.Background(), q, l.OfferID); o != nil {
 			if o.CheckoutURL != "" {
 				return o.CheckoutURL
 			}
@@ -353,7 +369,7 @@ func (c *Core) load(ctx context.Context, a Actor, id string) (*Session, *Problem
 	if s == nil || (s.ActorHash != a.Hash() && !(a.Protocol == ProtoMCP && s.Protocol == ProtoMCP)) {
 		return nil, notFound()
 	}
-	if s.ExpiresAt < store.Now() && (s.State == StateIncomplete || s.State == StateReady) {
+	if s.ExpiresAt < store.Now() && (s.State == StateIncomplete || s.State == StateReady || (s.State == StateEscalated && s.PaymentIntentID == "")) {
 		c.expire(ctx, s)
 	}
 	if s.State == StateCompleted {
@@ -392,6 +408,12 @@ func (c *Core) Update(ctx context.Context, a Actor, id string, in SessionInput) 
 		return nil, &Problem{Status: 400, Type: "invalid_request", Code: "invalid_state", Message: "the checkout session is " + s.State + " and cannot be modified"}
 	case StateProcessing:
 		return nil, &Problem{Status: 409, Type: "invalid_request", Code: "conflict", Message: "the checkout is being completed", RetryAfter: 5}
+	case StateEscalated:
+		// Never allow cart mutation while a PaymentIntent or pending order exists (e.g. 3DS),
+		// otherwise a buyer could authorize $1, swap the cart to $10,000, and complete.
+		if s.PaymentIntentID != "" || s.UpstreamOrderID != "" {
+			return nil, &Problem{Status: 409, Type: "invalid_request", Code: "conflict", Message: "the checkout session has a pending payment; complete or cancel it before modifying", RetryAfter: 5}
+		}
 	}
 	if p := c.apply(ctx, s, in); p != nil {
 		return nil, p
@@ -416,16 +438,53 @@ func (c *Core) Cancel(ctx context.Context, a Actor, id string) (*Session, *Probl
 		return nil, &Problem{Status: 405, Type: "invalid_request", Code: "not_cancelable", Message: "the checkout session is already " + s.State}
 	case StateProcessing:
 		return nil, &Problem{Status: 409, Type: "invalid_request", Code: "conflict", Message: "the checkout is being completed", RetryAfter: 5}
+	case StateEscalated:
+		if s.LeaseExpiresAt > store.Now() {
+			return nil, &Problem{Status: 409, Type: "invalid_request", Code: "conflict", Message: "the checkout is being reconciled", RetryAfter: 5}
+		}
 	}
 	if s.State == StateEscalated && s.UpstreamOrderID != "" && c.Backend.Orders() != nil {
-		// Abandoned 3DS: release the hold and the pending order.
+		// Claim the session atomically in SQLite BEFORE calling Stripe or the
+		// upstream store so neither a concurrent Complete nor Reconcile can fulfill
+		// an order whose payment is being canceled or refunded.
+		s.State = StateProcessing
+		s.SagaStep = StepCompensating
+		s.LeaseExpiresAt = store.Now() + int64(sagaLease/time.Second)
+		if err := saveSession(ctx, c.DB, s); err != nil {
+			if errors.Is(err, errSessionConflict) {
+				return nil, &Problem{Status: 409, Type: "invalid_request", Code: "conflict", Message: "the checkout session was modified concurrently; retry", RetryAfter: 2}
+			}
+			return nil, internalError("session store unavailable")
+		}
+		// Abandoned 3DS: release the hold, or refund if the buyer already completed 3DS.
 		if s.PaymentIntentID != "" && c.Stripe != nil {
 			cctx, cancel := context.WithTimeout(ctx, callTimeout)
 			_, err := c.Stripe.Cancel(cctx, s.PaymentIntentID)
 			cancel()
 			if err != nil {
-				c.Log.Warn("commerce: cancel payment intent failed", zap.String("session", s.ID), zap.Error(err))
-				_ = recordFailure(ctx, c.DB, s, "cancel_hold_failed", err.Error(), map[string]string{"payment_intent": s.PaymentIntentID})
+				gctx, gcancel := context.WithTimeout(ctx, callTimeout)
+				pi, gerr := c.Stripe.GetPaymentIntent(gctx, s.PaymentIntentID)
+				gcancel()
+				if gerr == nil && pi != nil && pi.Status == "succeeded" {
+					if !pi.IsRefunded() {
+						rctx, rcancel := context.WithTimeout(ctx, callTimeout)
+						rerr := c.Stripe.Refund(rctx, s.PaymentIntentID, "requested_by_customer")
+						rcancel()
+						if rerr != nil {
+							c.Log.Error("commerce: refund succeeded 3DS payment intent on cancel failed", zap.String("session", s.ID), zap.Error(rerr))
+							_ = recordFailure(ctx, c.DB, s, "auto_refund_failed", rerr.Error(), map[string]string{"payment_intent": s.PaymentIntentID, "order": s.UpstreamOrderID})
+							s.LeaseExpiresAt = store.Now() + 10
+							_ = saveSession(ctx, c.DB, s)
+							return nil, unavailable("payment was captured; refund could not be confirmed yet, retry shortly", 10)
+						}
+					}
+				} else if gerr != nil || pi == nil || pi.Status != "canceled" {
+					c.Log.Warn("commerce: cancel payment intent failed", zap.String("session", s.ID), zap.Error(err))
+					_ = recordFailure(ctx, c.DB, s, "cancel_hold_failed", err.Error(), map[string]string{"payment_intent": s.PaymentIntentID})
+					s.LeaseExpiresAt = store.Now() + 10
+					_ = saveSession(ctx, c.DB, s)
+					return nil, unavailable("could not cancel pending payment; retry shortly", 10)
+				}
 			}
 		}
 		cctx, cancel := context.WithTimeout(ctx, callTimeout)
@@ -442,6 +501,9 @@ func (c *Core) Cancel(ctx context.Context, a Actor, id string) (*Session, *Probl
 		return saveSession(ctx, tx, s)
 	})
 	if err != nil {
+		if errors.Is(err, errSessionConflict) {
+			return nil, &Problem{Status: 409, Type: "invalid_request", Code: "conflict", Message: "the checkout session was modified concurrently; retry", RetryAfter: 2}
+		}
 		return nil, internalError("session store unavailable")
 	}
 	return s, nil
@@ -460,6 +522,10 @@ func (c *Core) Complete(ctx context.Context, a Actor, id string, pay PaymentInpu
 		return nil, &Problem{Status: 400, Type: "invalid_request", Code: "invalid_state", Message: "the checkout session is canceled"}
 	case StateProcessing:
 		return nil, &Problem{Status: 409, Type: "invalid_request", Code: "conflict", Message: "the checkout is being completed", RetryAfter: 5}
+	case StateEscalated:
+		if s.LeaseExpiresAt > store.Now() {
+			return nil, &Problem{Status: 409, Type: "invalid_request", Code: "conflict", Message: "the checkout is being reconciled", RetryAfter: 5}
+		}
 	}
 	if pay.Buyer != nil {
 		s.Buyer = mergeBuyer(s.Buyer, pay.Buyer)
@@ -477,9 +543,14 @@ func (c *Core) Complete(ctx context.Context, a Actor, id string, pay PaymentInpu
 	if c.Backend.Stateless() || pay.Provider == "" || (pay.Provider == "stripe_spt" && c.Stripe == nil) {
 		return c.handoff(ctx, s, pay)
 	}
-	if pay.Provider == "x402" && (!c.X402Digital || s.NeedsShipping() && !c.Cfg.AllowX402ForPhysical) {
-		return nil, &Problem{Status: 400, Type: "invalid_request", Code: "unsupported",
-			Message: "x402 payment is only accepted for digital goods on this store (commerce.allow_x402_for_physical is off)"}
+	if pay.Provider == "x402" && !c.X402Allowed(s) {
+		msg := "x402 payment is only accepted for USD digital goods on this store"
+		if s.NeedsShipping() && !c.Cfg.AllowX402ForPhysical {
+			msg = "x402 payment is only accepted for digital goods on this store (commerce.allow_x402_for_physical is off)"
+		} else if !strings.EqualFold(s.Currency, "USD") {
+			msg = fmt.Sprintf("x402 payment only supports USD orders (this order is in %s)", s.Currency)
+		}
+		return nil, &Problem{Status: 400, Type: "invalid_request", Code: "unsupported", Message: msg}
 	}
 	return c.runSaga(ctx, s, &pay, false)
 }
@@ -487,13 +558,16 @@ func (c *Core) Complete(ctx context.Context, a Actor, id string, pay PaymentInpu
 // handoff escalates to the merchant's own checkout in a browser (continue_url).
 func (c *Core) handoff(ctx context.Context, s *Session, pay PaymentInput) (*Session, *Problem) {
 	s.State = StateEscalated
-	s.ContinueURL = c.handoffURL(s)
+	s.ContinueURL = c.handoffURL(c.DB, s)
 	msg := "Complete the purchase on the merchant's website."
 	if pay.Provider == "stripe_spt" && c.Stripe == nil {
 		msg = "This store does not accept delegated card payments; complete the purchase on the merchant's website."
 	}
 	s.Messages = append(s.Messages, Message{Type: MsgError, Code: "requires_buyer_input", Content: msg, Severity: SevBuyerInput})
 	if err := saveSession(ctx, c.DB, s); err != nil {
+		if errors.Is(err, errSessionConflict) {
+			return nil, &Problem{Status: 409, Type: "invalid_request", Code: "conflict", Message: "the checkout session was modified concurrently; retry", RetryAfter: 2}
+		}
 		return nil, internalError("session store unavailable")
 	}
 	return s, nil
@@ -520,10 +594,13 @@ func mergeBuyer(old, b *Buyer) *Buyer {
 }
 
 // ExpireSessions implements the session part of session_and_voucher_gc (SPEC
-// §5.6.2): abandoned sessions are canceled and their reservations released.
+// §5.6.2): abandoned sessions (including browser hand-off escalations without a
+// PaymentIntent) are canceled and their reservations released.
 func (c *Core) ExpireSessions(ctx context.Context) error {
 	now := store.Now()
-	rows, err := c.DB.QueryContext(ctx, `SELECT id FROM checkout_sessions WHERE internal_state IN ('incomplete', 'ready') AND expires_at < ?`, now)
+	rows, err := c.DB.QueryContext(ctx, `SELECT id FROM checkout_sessions WHERE
+		(internal_state IN ('incomplete', 'ready') AND expires_at < ?)
+		OR (internal_state = 'escalated' AND payment_intent_id IS NULL AND expires_at < ?)`, now, now)
 	if err != nil {
 		return err
 	}
@@ -542,6 +619,11 @@ func (c *Core) ExpireSessions(ctx context.Context) error {
 	}
 	// Escalated sessions keep their pending order until the 3DS window closes
 	// (Stripe cancels abandoned authorizations; SPEC_LOCK_NOTES U7).
-	_, err = c.DB.ExecContext(ctx, `UPDATE stock_reservations SET status = 'released' WHERE status = 'active' AND expires_at < ?`, now)
+	// Never release active reservations for sessions currently in processing or escalated.
+	_, err = c.DB.ExecContext(ctx, `UPDATE stock_reservations SET status = 'released'
+		WHERE status = 'active' AND expires_at < ?
+		AND checkout_session_id NOT IN (
+			SELECT id FROM checkout_sessions WHERE internal_state IN ('processing', 'escalated')
+		)`, now)
 	return err
 }

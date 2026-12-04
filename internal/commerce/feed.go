@@ -125,6 +125,53 @@ func (c *Core) FeedProducts(ctx context.Context) ([]feedProduct, error) {
 	return out, nil
 }
 
+type cachedFeed struct {
+	body   []byte
+	etag   string
+	digest string
+}
+
+func (c *Core) invalidateFeedCache() {
+	c.feedMu.Lock()
+	c.feedCache = nil
+	c.feedMu.Unlock()
+}
+
+func (c *Core) buildFeed(ctx context.Context) (*cachedFeed, error) {
+	c.feedMu.Lock()
+	if c.feedCache != nil {
+		cf := c.feedCache
+		c.feedMu.Unlock()
+		return cf, nil
+	}
+	c.feedMu.Unlock()
+
+	products, err := c.FeedProducts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var raw bytes.Buffer
+	enc := json.NewEncoder(&raw)
+	for _, p := range products {
+		_ = enc.Encode(p)
+	}
+	var gz bytes.Buffer
+	zw, _ := gzip.NewWriterLevel(&gz, gzip.DefaultCompression)
+	zw.Header.ModTime = zw.Header.ModTime.UTC() // zero time: deterministic output
+	_, _ = zw.Write(raw.Bytes())
+	_ = zw.Close()
+	body := gz.Bytes()
+	cf := &cachedFeed{
+		body:   body,
+		etag:   `"` + RawHash(raw.Bytes())[4:36] + `"`,
+		digest: ContentDigest(body),
+	}
+	c.feedMu.Lock()
+	c.feedCache = cf
+	c.feedMu.Unlock()
+	return cf, nil
+}
+
 // ServeFeed serves the ACP feed export.
 func (c *Core) ServeFeed(w http.ResponseWriter, r *http.Request) {
 	tok := os.Getenv(c.Cfg.ACP.FeedReadTokenEnv)
@@ -134,40 +181,28 @@ func (c *Core) ServeFeed(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"type": "invalid_request", "code": "unauthorized", "message": "a valid feed Bearer token is required"})
 		return
 	}
-	products, err := c.FeedProducts(r.Context())
+	cf, err := c.buildFeed(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"type": "service_unavailable", "code": "catalog_unavailable", "message": "catalog unavailable"})
 		return
 	}
-	var raw bytes.Buffer
-	enc := json.NewEncoder(&raw)
-	for _, p := range products {
-		_ = enc.Encode(p)
-	}
-	var gz bytes.Buffer
-	zw, _ := gzip.NewWriterLevel(&gz, gzip.BestCompression)
-	zw.Header.ModTime = zw.Header.ModTime.UTC() // zero time: deterministic output
-	_, _ = zw.Write(raw.Bytes())
-	_ = zw.Close()
-	body := gz.Bytes()
-	etag := `"` + RawHash(raw.Bytes())[4:36] + `"`
-	if r.Header.Get("If-None-Match") == etag {
+	if r.Header.Get("If-None-Match") == cf.etag {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 	w.Header().Set("Content-Type", "application/gzip")
 	w.Header().Set("Content-Disposition", `attachment; filename="acp.ndjson.gz"`)
-	w.Header().Set("Content-Digest", ContentDigest(body))
-	w.Header().Set("ETag", etag)
+	w.Header().Set("Content-Digest", cf.digest)
+	w.Header().Set("ETag", cf.etag)
 	w.Header().Set("Cache-Control", "private, max-age=300")
 	if r.Method == http.MethodHead {
 		return
 	}
-	_, _ = w.Write(body)
+	_, _ = w.Write(cf.body)
 }
 
-// ServeOrderPage serves the order permalink (no buyer data: order ids are random
-// 96-bit capabilities, the page shows status, items and totals only).
+// ServeOrderPage serves the order permalink (no buyer data or download links:
+// order ids are unauthenticated capabilities, the page shows status, items and totals only).
 func (c *Core) ServeOrderPage(w http.ResponseWriter, r *http.Request, id string) {
 	o, s := c.OrderByID(r.Context(), id)
 	if o == nil {

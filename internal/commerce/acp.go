@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 
@@ -434,8 +435,7 @@ func (c *Core) ACPSession(s *Session) *acpSession {
 		out.ContinueURL = s.ContinueURL
 	}
 	if s.State == StateCompleted && s.Order != nil {
-		out.Order = &acpOrderRef{ID: s.Order.OrderID, CheckoutSessionID: s.ID, PermalinkURL: c.permalink(s.Order),
-			Type: "order", OrderNumber: s.Meta.OrderNumber, Status: acpOrderStatus(s.Order.Status)}
+		out.Order = c.ACPOrder(s, s.Order)
 	}
 	return out
 }
@@ -509,7 +509,7 @@ func (c *Core) deliveryURL(o *Order, offerID string) string {
 	if t == "" {
 		return ""
 	}
-	return strings.NewReplacer("{order_id}", o.OrderID, "{offer_id}", offerID).Replace(t)
+	return strings.NewReplacer("{order_id}", url.PathEscape(o.OrderID), "{offer_id}", url.PathEscape(offerID)).Replace(t)
 }
 
 // ---- request parsing ----
@@ -822,7 +822,7 @@ func (c *Core) ServeACP(w http.ResponseWriter, r *http.Request, rc *gateway.ReqC
 
 // idempotent runs fn under an idempotency key (SPEC §4.7, SPEC_LOCK_NOTES A7).
 func (c *Core) idempotent(w http.ResponseWriter, r *http.Request, scope, key, endpoint, hash string, perr func(http.ResponseWriter, *Problem), fn func(http.ResponseWriter)) {
-	replay, err := idemBegin(r.Context(), c.DB, scope, key, endpoint, hash)
+	replay, leaseToken, err := idemBegin(r.Context(), c.DB, scope, key, endpoint, hash)
 	switch {
 	case err == errIdemConflict:
 		perr(w, &Problem{Status: 422, Type: "invalid_request", Code: "idempotency_conflict",
@@ -849,7 +849,7 @@ func (c *Core) idempotent(w http.ResponseWriter, r *http.Request, scope, key, en
 	func() {
 		defer func() {
 			if rec := recover(); rec != nil {
-				idemAbort(r.Context(), c.DB, scope, key)
+				idemAbort(r.Context(), c.DB, scope, key, leaseToken)
 				panic(rec)
 			}
 		}()
@@ -861,7 +861,7 @@ func (c *Core) idempotent(w http.ResponseWriter, r *http.Request, scope, key, en
 			hdrs[k] = v
 		}
 	}
-	idemFinish(detached(r.Context()), c.DB, scope, key, IdemResponse{Status: cw.status, Headers: hdrs, Body: cw.buf.Bytes()})
+	idemFinish(detached(r.Context()), c.DB, scope, key, leaseToken, IdemResponse{Status: cw.status, Headers: hdrs, Body: cw.buf.Bytes()})
 	cw.flushTo(w)
 }
 

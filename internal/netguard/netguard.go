@@ -38,7 +38,9 @@ var blockedPrefixes = mustPrefixes(
 	"255.255.255.255/32", // broadcast
 	"::/128",             // unspecified
 	"::1/128",            // loopback
+	"::/96",              // deprecated IPv4-compatible IPv6
 	"::ffff:0:0/96",      // IPv4-mapped (checked again after unmapping)
+	"::ffff:0:0:0/96",    // IPv4-translated (RFC 2765)
 	"64:ff9b::/96",       // NAT64
 	"64:ff9b:1::/48",     // local-use NAT64
 	"100::/64",           // discard
@@ -60,10 +62,10 @@ func mustPrefixes(ss ...string) []netip.Prefix {
 
 // IsPublic reports whether ip is a globally routable unicast address.
 func IsPublic(ip netip.Addr) bool {
-	if !ip.IsValid() {
+	if !ip.IsValid() || ip.Zone() != "" {
 		return false
 	}
-	ip = ip.Unmap()
+	ip = ip.Unmap().WithZone("")
 	for _, p := range blockedPrefixes {
 		if p.Contains(ip) {
 			return false
@@ -95,6 +97,8 @@ func Dialer() *net.Dialer {
 type Options struct {
 	Timeout      time.Duration
 	MaxRedirects int
+	// NoRedirects disables following HTTP redirects completely (overrides MaxRedirects).
+	NoRedirects bool
 	// AllowHTTP permits plain-http URLs. Off by default: client-influenced fetches
 	// must use https.
 	AllowHTTP bool
@@ -106,8 +110,9 @@ func Client(o Options) *http.Client {
 	if o.Timeout == 0 {
 		o.Timeout = 10 * time.Second
 	}
-	if o.MaxRedirects == 0 {
-		o.MaxRedirects = 3
+	maxRedir := o.MaxRedirects
+	if !o.NoRedirects && maxRedir == 0 {
+		maxRedir = 3
 	}
 	tr := &http.Transport{
 		Proxy:                 nil,
@@ -122,7 +127,10 @@ func Client(o Options) *http.Client {
 		Transport: &schemeGuard{rt: tr, allowHTTP: o.AllowHTTP},
 		Timeout:   o.Timeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= o.MaxRedirects {
+			if o.NoRedirects || maxRedir < 0 {
+				return fmt.Errorf("netguard: redirects are not allowed")
+			}
+			if len(via) >= maxRedir {
 				return fmt.Errorf("netguard: too many redirects")
 			}
 			return nil

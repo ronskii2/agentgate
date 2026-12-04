@@ -106,7 +106,7 @@ type dirEntry struct {
 func New(directories []string, trustedKeys []string) (*Verifier, error) {
 	v := &Verifier{
 		trusted: map[string]bool{}, builtin: map[string]*httpsig.Key{}, cache: map[string]*dirEntry{},
-		Client: netguard.Client(netguard.Options{Timeout: fetchTimeout, MaxRedirects: 0}),
+		Client: netguard.Client(netguard.Options{Timeout: fetchTimeout, NoRedirects: true}),
 		Now:    time.Now,
 	}
 	for _, d := range directories {
@@ -334,9 +334,11 @@ func (v *Verifier) directory(ctx context.Context, origin string) map[string]*htt
 }
 
 func (v *Verifier) fetch(ctx context.Context, origin string) (map[string]*httpsig.Key, time.Duration, error) {
-	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	// Detach from client request cancellation so a client disconnect mid-fetch
+	// cannot poison the shared negative directory cache for NegativeTTL.
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fetchTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+WellKnownPath, nil)
+	req, err := http.NewRequestWithContext(fctx, http.MethodGet, origin+WellKnownPath, nil)
 	if err != nil {
 		return nil, 0, err
 	}

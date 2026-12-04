@@ -41,6 +41,9 @@ type Service struct {
 	MaxFullBytes int
 	Title        string
 	Description  string
+	// Policy, when set, classifies a page path against the site's live exclude
+	// and x402 rules so newly added rules take effect before the next sync.
+	Policy func(path string) string
 
 	mu      sync.RWMutex
 	indexed map[string]bool // paths with render_status ok, not native, not excluded
@@ -72,6 +75,9 @@ func (s *Service) Reload(ctx context.Context) error {
 	for rows.Next() {
 		var p string
 		rows.Scan(&p)
+		if s.Policy != nil && s.Policy(p) == "excluded" {
+			continue
+		}
 		idx[p] = true
 	}
 	s.mu.Lock()
@@ -145,7 +151,12 @@ func (s *Service) WriteMarkdown(w http.ResponseWriter, r *http.Request, res *Res
 	switch v {
 	case VariantMirror:
 		h.Set("X-Robots-Tag", "noindex, nofollow")
-		h.Set("Cache-Control", "public, max-age=300")
+		if res.Policy == "x402" {
+			h.Set("Cache-Control", "private, no-store")
+			h.Set("CDN-Cache-Control", "no-store")
+		} else {
+			h.Set("Cache-Control", "public, max-age=300")
+		}
 	case VariantNegotiated:
 		h.Set("Cache-Control", "private, no-store")
 		h.Set("CDN-Cache-Control", "no-store")
@@ -208,6 +219,20 @@ var llmsRe = regexp.MustCompile(`^/llms(?:-([a-z0-9-]{1,40}))?\.txt$`)
 // IsLLMSPath reports whether path is /llms.txt, /llms-full.txt or /llms-{section}.txt.
 func IsLLMSPath(path string) bool { return llmsRe.MatchString(path) }
 
+// maxLLMSCacheEntries bounds the per-site llms*.txt cache so varying Host headers
+// cannot exhaust memory.
+const maxLLMSCacheEntries = 32
+
+func normalizeBaseURL(u string) string {
+	u = strings.ToLower(strings.TrimRight(strings.TrimSpace(u), "/"))
+	if strings.HasPrefix(u, "https://") {
+		u = strings.TrimSuffix(u, ":443")
+	} else if strings.HasPrefix(u, "http://") {
+		u = strings.TrimSuffix(u, ":80")
+	}
+	return u
+}
+
 // ServeLLMS serves /llms.txt, /llms-full.txt and /llms-{section}.txt.
 func (s *Service) ServeLLMS(w http.ResponseWriter, r *http.Request, baseURL string) {
 	m := llmsRe.FindStringSubmatch(r.URL.Path)
@@ -215,6 +240,7 @@ func (s *Service) ServeLLMS(w http.ResponseWriter, r *http.Request, baseURL stri
 		http.NotFound(w, r)
 		return
 	}
+	baseURL = normalizeBaseURL(baseURL)
 	name := m[1]
 	key := name + "|" + baseURL
 	s.mu.RLock()
@@ -241,10 +267,16 @@ func (s *Service) ServeLLMS(w http.ResponseWriter, r *http.Request, baseURL stri
 			return
 		}
 		c = cached{body: body, tokens: tokenizer.Count(string(body)), version: ver}
-		memory.Release() // building a file for thousands of pages churns the heap
 		s.mu.Lock()
+		if len(s.llms) >= maxLLMSCacheEntries {
+			s.llms = map[string]cached{}
+		}
+		shouldRelease := len(s.llms) < 4 && len(body) > 64<<10
 		s.llms[key] = c
 		s.mu.Unlock()
+		if shouldRelease {
+			memory.Release()
+		}
 	}
 	h := w.Header()
 	h.Set("Content-Type", "text/plain; charset=utf-8")

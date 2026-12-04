@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	stdpath "path"
 	"regexp"
 	"strings"
 	"sync"
@@ -45,6 +46,9 @@ const callHeader = "X-Agentgate-Mcp-Call"
 // maxToolResponse bounds upstream bodies returned to MCP clients.
 const maxToolResponse = 1 << 20
 
+// maxMCPRequestBody bounds incoming POST /mcp request bodies.
+const maxMCPRequestBody = 4 << 20
+
 func init() {
 	gateway.RegisterLayer(newLayer)
 	config.Validators = append(config.Validators, validateOpenAPI)
@@ -52,11 +56,12 @@ func init() {
 
 // Layer serves the MCP endpoint of a site.
 type Layer struct {
-	site *gateway.Site
-	cfg  *config.MCP
-	srv  *mcp.Server
-	h    http.Handler
-	log  *zap.Logger
+	site     *gateway.Site
+	cfg      *config.MCP
+	srv      *mcp.Server
+	h        http.Handler
+	log      *zap.Logger
+	builtins map[string]bool
 
 	calls sync.Map // call id -> *callCtx
 	mu    sync.RWMutex
@@ -72,7 +77,7 @@ func newLayer(_ caddy.Context, s *gateway.Site) (gateway.Layer, error) {
 	if !s.Cfg.MCP.Enabled {
 		return nil, nil
 	}
-	l := &Layer{site: s, cfg: &s.Cfg.MCP, log: s.Log.Named("mcp")}
+	l := &Layer{site: s, cfg: &s.Cfg.MCP, log: s.Log.Named("mcp"), builtins: map[string]bool{}}
 	title := s.Cfg.Content.Title
 	if title == "" && len(s.Cfg.Domains) > 0 {
 		title = s.Cfg.Domains[0]
@@ -164,10 +169,16 @@ func (l *Layer) refreshRemote(ctx context.Context, spec string) error {
 	return l.loadOpenAPI(ctx, b)
 }
 
+var pathParamPlaceholderRe = regexp.MustCompile(`\{[^}]+\}`)
+
 func (l *Layer) policy() Policy {
-	return Policy{AllowWrite: l.cfg.AllowWriteOps, AllowDestructive: l.cfg.AllowDestructiveOps, RuleFor: func(tool string) string {
-		return ruleFor(l.site.Cfg, tool)
-	}}
+	return Policy{
+		AllowWrite:       l.cfg.AllowWriteOps,
+		AllowDestructive: l.cfg.AllowDestructiveOps,
+		RuleForOp: func(op *Operation) string {
+			return ruleForOp(l.site.Cfg, op)
+		},
+	}
 }
 
 func ruleFor(s *config.Site, tool string) string {
@@ -182,10 +193,70 @@ func ruleFor(s *config.Site, tool string) string {
 	return ""
 }
 
+func ruleForOp(s *config.Site, op *Operation) string {
+	if !s.X402.Enabled {
+		return ""
+	}
+	if id := ruleFor(s, op.ID); id != "" {
+		return id
+	}
+	if op.OperationID != "" {
+		if id := ruleFor(s, op.OperationID); id != "" {
+			return id
+		}
+	}
+	samplePath := gateway.NormalizePath(pathParamPlaceholderRe.ReplaceAllString(op.Path, "x"))
+	sampleTrim := strings.TrimSuffix(samplePath, "/")
+	if sampleTrim == "" {
+		sampleTrim = "/"
+	}
+	method := strings.ToUpper(op.Method)
+	for _, r := range s.X402.Rules {
+		if r.MatchPath == "" {
+			continue
+		}
+		methodOK := false
+		for _, m := range r.Methods {
+			if strings.EqualFold(m, method) {
+				methodOK = true
+				break
+			}
+		}
+		if !methodOK {
+			continue
+		}
+		pat := r.MatchPath
+		exactTrim := ""
+		if !strings.Contains(pat, "*") && strings.HasSuffix(pat, "/") && pat != "/" {
+			exactTrim = strings.TrimSuffix(pat, "/")
+		}
+		if gateway.GlobMatch(pat, samplePath) || gateway.GlobMatch(pat, sampleTrim) || (exactTrim != "" && sampleTrim == exactTrim) {
+			return r.ID
+		}
+	}
+	return ""
+}
+
 func (l *Layer) loadOpenAPI(ctx context.Context, spec []byte) error {
 	ops, err := ParseOpenAPI(spec)
 	if err != nil {
 		return err
+	}
+	// Never let an OpenAPI operationId shadow or delete a built-in tool.
+	taken := map[string]bool{}
+	for name := range l.builtins {
+		taken[name] = true
+	}
+	for _, op := range ops {
+		if taken[op.ID] {
+			base := "op_" + op.ID
+			cand := base
+			for i := 2; taken[cand]; i++ {
+				cand = fmt.Sprintf("%s_%d", base, i)
+			}
+			op.ID = cand
+		}
+		taken[op.ID] = true
 	}
 	l.policy().Apply(ops)
 	if err := Save(ctx, l.site.DB, ops); err != nil {
@@ -197,7 +268,9 @@ func (l *Layer) loadOpenAPI(ctx context.Context, spec []byte) error {
 	l.mu.Unlock()
 	var removed []string
 	for _, o := range old {
-		removed = append(removed, o.ID)
+		if !l.builtins[o.ID] {
+			removed = append(removed, o.ID)
+		}
 	}
 	if len(removed) > 0 {
 		l.srv.RemoveTools(removed...)
@@ -214,12 +287,22 @@ func (l *Layer) loadOpenAPI(ctx context.Context, spec []byte) error {
 		if desc == "" {
 			desc = op.Method + " " + op.Path
 		}
-		t := &mcp.Tool{Name: op.ID, Description: l.describe(op.ID, desc), InputSchema: op.InputSchema,
+		t := &mcp.Tool{Name: op.ID, Description: l.describeOp(op, desc), InputSchema: op.InputSchema,
 			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: op.Safety == SafetyRead, DestructiveHint: boolPtr(op.Safety == SafetyDestructive)}}
-		l.srv.AddTool(t, l.wrap(op.ID, func(ctx context.Context, cc *callCtx, args json.RawMessage) (runner, *mcp.CallToolResult) {
-			return l.prepareOperation(op, cc, args)
-		}))
+		if err := l.safeAddTool(t, l.wrapOp(op)); err != nil {
+			l.log.Warn("skipping OpenAPI tool with invalid schema", zap.String("tool", op.ID), zap.Error(err))
+		}
 	}
+	return nil
+}
+
+func (l *Layer) safeAddTool(t *mcp.Tool, h mcp.ToolHandler) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("mcp tool %s: %v", t.Name, r)
+		}
+	}()
+	l.srv.AddTool(t, h)
 	return nil
 }
 
@@ -237,12 +320,34 @@ func (l *Layer) describe(tool, desc string) string {
 	return desc
 }
 
+func (l *Layer) describeOp(op *Operation, desc string) string {
+	e := pay402.EngineFor(l.site)
+	if e == nil {
+		return desc
+	}
+	r := e.MatchTool(op.ID)
+	if r == nil && op.OperationID != "" {
+		r = e.MatchTool(op.OperationID)
+	}
+	if r == nil {
+		sample := pathParamPlaceholderRe.ReplaceAllString(op.Path, "x")
+		r = e.MatchHTTP(op.Method, sample)
+	}
+	if r != nil {
+		return fmt.Sprintf("%s\n\nPaid tool: %s atomic units of %s on %s via x402 (settled before execution).", desc, r.AmountAtomic, e.Token.Asset, e.Token.Network)
+	}
+	return desc
+}
+
 // Handle implements gateway.HTTPLayer.
 func (l *Layer) Handle(w http.ResponseWriter, r *http.Request, _ caddyhttp.Handler, rc *gateway.ReqCtx) (bool, error) {
 	if r.URL.Path != l.cfg.Path && r.URL.Path != strings.TrimSuffix(l.cfg.Path, "/")+"/" {
 		return false, nil
 	}
 	rc.Protocol = "mcp"
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxMCPRequestBody)
+	}
 	var idb [12]byte
 	_, _ = rand.Read(idb[:])
 	id := hex.EncodeToString(idb[:])
@@ -273,6 +378,39 @@ type paidCall struct {
 
 // prepareFunc validates arguments before any payment is taken.
 type prepareFunc func(ctx context.Context, cc *callCtx, args json.RawMessage) (runner, *mcp.CallToolResult)
+
+func (l *Layer) wrapOp(op *Operation) mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		cc := l.callFor(req)
+		args := req.Params.Arguments
+		resolvedPath, run, bad := l.prepareOperation(op, cc, args)
+		if bad != nil {
+			return bad, nil
+		}
+		e := pay402.EngineFor(l.site)
+		var rule *pay402.Rule
+		if e != nil {
+			rule = e.MatchTool(op.ID)
+			if rule == nil && op.OperationID != "" {
+				rule = e.MatchTool(op.OperationID)
+			}
+			// Never allow an OpenAPI MCP tool to bypass an HTTP match_path x402 rule.
+			if rule == nil {
+				rule = e.MatchHTTP(op.Method, resolvedPath)
+			}
+		}
+		if rule == nil {
+			res, _ := run(ctx, nil)
+			return res, nil
+		}
+		if e.Cfg.DryRun {
+			cc.rc.ShadowUSDMicros += e.USDMicros(rule.AmountAtomic)
+			res, _ := run(ctx, nil)
+			return res, nil
+		}
+		return l.paid(ctx, req, cc, e, rule, op.ID, args, run), nil
+	}
+}
 
 func (l *Layer) wrap(tool string, prepare prepareFunc) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -308,7 +446,7 @@ func (l *Layer) paid(ctx context.Context, req *mcp.CallToolRequest, cc *callCtx,
 	meta := map[string]any(req.Params.Meta)
 	ip := gateway.ClientIP(cc.r)
 	if tok, _ := meta[pay402.MetaRetryVoucher].(string); tok != "" {
-		v, f := e.LookupVoucher(ctx, tok, route, bodyHash)
+		v, f := e.ClaimVoucher(ctx, tok, route, bodyHash)
 		if f != nil {
 			cc.rc.ErrorCode = f.Reason
 			return paymentRequired(offer, f.Reason, nil)
@@ -316,6 +454,7 @@ func (l *Layer) paid(ctx context.Context, req *mcp.CallToolRequest, cc *callCtx,
 		cc.rc.Payer = v.Payer
 		res, failed := run(ctx, &paidCall{receiptID: v.ReceiptID, payer: v.Payer})
 		if failed {
+			e.ReleaseVoucher(ctx, v.ID)
 			res.IsError = true
 			setMeta(res, pay402.MetaRetryVoucher, tok)
 			return res
@@ -408,13 +547,13 @@ func textResult(s string, isErr bool) *mcp.CallToolResult {
 
 // ---- OpenAPI operations ----
 
-func (l *Layer) prepareOperation(op *Operation, cc *callCtx, raw json.RawMessage) (runner, *mcp.CallToolResult) {
+func (l *Layer) prepareOperation(op *Operation, cc *callCtx, raw json.RawMessage) (string, runner, *mcp.CallToolResult) {
 	args := map[string]any{}
 	if len(bytes.TrimSpace(raw)) > 0 {
 		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.UseNumber()
 		if err := dec.Decode(&args); err != nil {
-			return nil, textResult("arguments must be a JSON object: "+err.Error(), true)
+			return "", nil, textResult("arguments must be a JSON object: "+err.Error(), true)
 		}
 	}
 	path := op.Path
@@ -424,13 +563,17 @@ func (l *Layer) prepareOperation(op *Operation, cc *callCtx, raw json.RawMessage
 		v, ok := args[p.Arg]
 		if !ok || v == nil {
 			if p.Required {
-				return nil, textResult("missing required argument "+p.Arg, true)
+				return "", nil, textResult("missing required argument "+p.Arg, true)
 			}
 			continue
 		}
 		switch p.In {
 		case "path":
-			path = strings.ReplaceAll(path, "{"+p.Name+"}", url.PathEscape(scalar(v)))
+			val := scalar(v)
+			if val == "" || val == "." || val == ".." || strings.ContainsAny(val, "/\\\x00") {
+				return "", nil, textResult("invalid path parameter "+p.Arg, true)
+			}
+			path = strings.ReplaceAll(path, "{"+p.Name+"}", url.PathEscape(val))
 		case "query":
 			if arr, ok := v.([]any); ok {
 				for _, x := range arr {
@@ -444,7 +587,15 @@ func (l *Layer) prepareOperation(op *Operation, cc *callCtx, raw json.RawMessage
 		}
 	}
 	if strings.Contains(path, "{") {
-		return nil, textResult("unresolved path parameters in "+path, true)
+		return "", nil, textResult("unresolved path parameters in "+path, true)
+	}
+	for _, seg := range strings.Split(path, "/") {
+		if seg == "." || seg == ".." {
+			return "", nil, textResult("invalid resolved path", true)
+		}
+	}
+	if stdpath.Clean("/"+path) != strings.TrimSuffix(gateway.NormalizePath(path), "/") && gateway.NormalizePath(path) != "/" {
+		return "", nil, textResult("invalid resolved path", true)
 	}
 	var body []byte
 	if b, ok := args["body"]; ok && op.HasBody {
@@ -454,16 +605,11 @@ func (l *Layer) prepareOperation(op *Operation, cc *callCtx, raw json.RawMessage
 	if len(q) > 0 {
 		target += "?" + q.Encode()
 	}
-	auth := ""
-	switch op.AuthMode {
-	case AuthStaticKey:
-		if l.cfg.StaticAuthEnv != "" {
-			auth = os.Getenv(l.cfg.StaticAuthEnv)
-		}
-	case AuthPassthrough:
-		auth = cc.r.Header.Get("Authorization")
+	passthroughAuth := ""
+	if op.AuthMode == AuthPassthrough {
+		passthroughAuth = cc.r.Header.Get("Authorization")
 	}
-	return func(ctx context.Context, paid *paidCall) (*mcp.CallToolResult, bool) {
+	return path, func(ctx context.Context, paid *paidCall) (*mcp.CallToolResult, bool) {
 		timeout := l.cfg.UpstreamTimeout.D()
 		if timeout <= 0 {
 			timeout = 30 * time.Second
@@ -485,12 +631,24 @@ func (l *Layer) prepareOperation(op *Operation, cc *callCtx, raw json.RawMessage
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		if auth != "" {
-			name := "Authorization"
-			if op.AuthMode == AuthStaticKey && l.cfg.StaticAuthHeader != "" {
-				name = l.cfg.StaticAuthHeader
+		// Only inject the shared service key when payment was actually collected
+		// (or a valid retry voucher was redeemed). Unpaid dry_run calls must never
+		// forward the merchant's service credential to the origin.
+		switch op.AuthMode {
+		case AuthStaticKey:
+			if paid != nil && l.cfg.StaticAuthEnv != "" {
+				if auth := os.Getenv(l.cfg.StaticAuthEnv); auth != "" {
+					name := "Authorization"
+					if l.cfg.StaticAuthHeader != "" {
+						name = l.cfg.StaticAuthHeader
+					}
+					req.Header.Set(name, auth)
+				}
 			}
-			req.Header.Set(name, auth)
+		case AuthPassthrough:
+			if passthroughAuth != "" {
+				req.Header.Set("Authorization", passthroughAuth)
+			}
 		}
 		if paid != nil {
 			req.Header.Set(pay402.HeaderIdempotencyKey, pay402.IdempotencyKey(paid.receiptID))
@@ -581,6 +739,8 @@ func parseSearch(raw json.RawMessage) (searchArgs, *mcp.CallToolResult) {
 }
 
 func (l *Layer) addBuiltinDocs() {
+	l.builtins["search_docs"] = true
+	l.builtins["get_doc"] = true
 	l.srv.AddTool(&mcp.Tool{Name: "search_docs", Description: l.describe("search_docs", "Full-text search over the site's public documentation and pages. Returns titles, URLs of the Markdown versions and snippets."),
 		InputSchema: searchSchema, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
 		l.wrap("search_docs", func(_ context.Context, cc *callCtx, raw json.RawMessage) (runner, *mcp.CallToolResult) {
@@ -606,7 +766,7 @@ func (l *Layer) addBuiltinDocs() {
 				for _, p := range docCandidates(a.Path) {
 					var md, policy, status string
 					err := l.site.DB.QueryRowContext(ctx, `SELECT markdown_body, access_policy, render_status FROM resources WHERE path = ?`, p).Scan(&md, &policy, &status)
-					if err == nil && policy == "public" && status == "ok" {
+					if err == nil && policy == "public" && status == "ok" && l.site.PathPolicy(p) == "public" {
 						return textResult(md, false), false
 					}
 				}
@@ -641,7 +801,7 @@ func (l *Layer) searchDocs(ctx context.Context, cc *callCtx, a searchArgs) *mcp.
 	rows, err := l.site.DB.QueryContext(ctx, `SELECT r.path, r.title, r.summary, r.section, snippet(resources_fts, 3, '', '', '…', 24)
 		FROM resources_fts JOIN resources r ON r.id = resources_fts.rowid
 		WHERE resources_fts MATCH ? AND r.render_status = 'ok' AND r.access_policy = 'public'
-		ORDER BY bm25(resources_fts) LIMIT ?`, q, a.Limit)
+		ORDER BY bm25(resources_fts) LIMIT ?`, q, a.Limit*3)
 	if err != nil {
 		return textResult("search failed", true)
 	}
@@ -658,9 +818,15 @@ func (l *Layer) searchDocs(ctx context.Context, cc *callCtx, a searchArgs) *mcp.
 	var hits []hit
 	var md strings.Builder
 	for rows.Next() {
+		if len(hits) >= a.Limit {
+			break
+		}
 		var h hit
 		var path string
 		if rows.Scan(&path, &h.Title, &h.Summary, &h.Section, &h.Snippet) != nil {
+			continue
+		}
+		if l.site.PathPolicy(path) != "public" {
 			continue
 		}
 		h.URL = base + path
@@ -675,6 +841,7 @@ func (l *Layer) searchDocs(ctx context.Context, cc *callCtx, a searchArgs) *mcp.
 }
 
 func (l *Layer) addBuiltinCatalog() {
+	l.builtins["search_catalog"] = true
 	l.srv.AddTool(&mcp.Tool{Name: "search_catalog", Description: l.describe("search_catalog", "Search the product catalog. Returns offers with price, availability and product URL."),
 		InputSchema: searchSchema, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
 		l.wrap("search_catalog", func(_ context.Context, _ *callCtx, raw json.RawMessage) (runner, *mcp.CallToolResult) {
@@ -745,7 +912,7 @@ func validateOpenAPI(c *config.Config, is *config.Issues) {
 			continue
 		}
 		Policy{AllowWrite: s.MCP.AllowWriteOps, AllowDestructive: s.MCP.AllowDestructiveOps,
-			RuleFor: func(t string) string { return ruleFor(s, t) }}.Apply(ops)
+			RuleForOp: func(op *Operation) string { return ruleForOp(s, op) }}.Apply(ops)
 		known := map[string]bool{}
 		for _, op := range ops {
 			known[op.ID], known[op.OperationID] = true, true

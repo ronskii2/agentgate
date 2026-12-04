@@ -3,6 +3,7 @@ package commerce
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -47,6 +48,9 @@ func (c *Core) runSaga(ctx context.Context, s *Session, pay *PaymentInput, resum
 			s.SagaStep = StepCreateOrder
 		}
 		if err := c.persist(ctx, s); err != nil {
+			if errors.Is(err, errSessionConflict) {
+				return nil, &Problem{Status: 409, Type: "invalid_request", Code: "conflict", Message: "the checkout is already being completed", RetryAfter: 5}
+			}
 			return nil, internalError("session store unavailable")
 		}
 	}
@@ -74,9 +78,15 @@ func (c *Core) runSaga(ctx context.Context, s *Session, pay *PaymentInput, resum
 			if o.TotalMinor != s.Totals.Total || (o.Currency != "" && !strings.EqualFold(o.Currency, s.Currency)) {
 				return c.totalsMismatch(ctx, s, o)
 			}
-		}
-		if err := c.step(ctx, s, StepCharge); err != nil {
-			return nil, internalError("session store unavailable")
+			if err := c.step(ctx, s, StepCharge); err != nil {
+				return nil, internalError("session store unavailable")
+			}
+		} else {
+			// Crashed between persisting UpstreamOrderID and advancing to StepVerifyTotals:
+			// never skip total verification.
+			if err := c.step(ctx, s, StepVerifyTotals); err != nil {
+				return nil, internalError("session store unavailable")
+			}
 		}
 	}
 	if s.SagaStep == StepVerifyTotals {
@@ -87,7 +97,7 @@ func (c *Core) runSaga(ctx context.Context, s *Session, pay *PaymentInput, resum
 		if err != nil {
 			return c.stall(ctx, s, "read pending order", err)
 		}
-		if o == nil || (o.TotalMinor != 0 && o.TotalMinor != s.Totals.Total) {
+		if o == nil || o.TotalMinor != s.Totals.Total || (o.Currency != "" && !strings.EqualFold(o.Currency, s.Currency)) {
 			return c.totalsMismatch(ctx, s, o)
 		}
 		if err := c.step(ctx, s, StepCharge); err != nil {
@@ -104,6 +114,9 @@ func (c *Core) runSaga(ctx context.Context, s *Session, pay *PaymentInput, resum
 	if s.SagaStep == StepMarkPaid {
 		return c.markPaid(ctx, s)
 	}
+	if s.SagaStep == StepCompensating {
+		return c.refundDeleted(ctx, s)
+	}
 	if s.SagaStep == StepDone {
 		return s, nil
 	}
@@ -118,7 +131,8 @@ func (c *Core) stall(ctx context.Context, s *Session, what string, err error) (*
 	if s.SagaStep == StepCreateOrder && s.UpstreamOrderID == "" && !strings.Contains(err.Error(), "timeout") {
 		var we *wooError
 		var se *StripeError
-		if errorsAs(err, &we) && we.Status < 500 || errorsAs(err, &se) && se.Status < 500 {
+		var whe *webhookError
+		if errorsAs(err, &we) && we.Status < 500 || errorsAs(err, &se) && se.Status < 500 || errorsAs(err, &whe) && whe.Status < 500 {
 			// A definitive rejection before any money moved: back to ready.
 			return c.backToReady(ctx, s, Message{Type: MsgError, Code: "invalid", Content: "The store rejected the order: " + err.Error(), Severity: SevRecoverable})
 		}
@@ -216,6 +230,29 @@ func (c *Core) chargeStripe(ctx context.Context, s *Session, resume bool) (*Sess
 			return nil, internalError("session store unavailable")
 		}
 	}
+	// Verify that the PaymentIntent amount and currency match the session totals
+	// before fulfilling (protects against mismatched or tampered resumed intents).
+	if (pi.Amount > 0 && pi.Amount != s.Totals.Total) || (pi.Currency != "" && !strings.EqualFold(pi.Currency, s.Currency)) {
+		c.Log.Error("commerce: payment intent amount/currency mismatch; refusing fulfillment",
+			zap.String("session", s.ID), zap.Int64("pi_amount", pi.Amount), zap.String("pi_currency", pi.Currency),
+			zap.Int64("session_total", s.Totals.Total), zap.String("session_currency", s.Currency))
+		switch pi.Status {
+		case "succeeded":
+			if rerr := c.Stripe.Refund(cctx, pi.ID, "requested_by_customer"); rerr != nil {
+				_ = recordFailure(ctx, c.DB, s, "auto_refund_failed", rerr.Error(), map[string]string{"payment_intent": pi.ID, "reason": "amount_mismatch"})
+			}
+		case "requires_capture", "requires_action", "requires_confirmation":
+			if _, cerr := c.Stripe.Cancel(cctx, pi.ID); cerr != nil {
+				_ = recordFailure(ctx, c.DB, s, "cancel_hold_failed", cerr.Error(), map[string]string{"payment_intent": pi.ID, "reason": "amount_mismatch"})
+			}
+		}
+		return c.declined(ctx, s, "amount_mismatch")
+	}
+	if pi.IsRefunded() {
+		c.Log.Warn("commerce: payment intent was already refunded; refusing fulfillment",
+			zap.String("session", s.ID), zap.String("payment_intent", pi.ID))
+		return c.declined(ctx, s, "payment_refunded")
+	}
 	switch pi.Status {
 	case "succeeded":
 		s.ChargeID = pi.ChargeID()
@@ -251,7 +288,7 @@ func (c *Core) chargeStripe(ctx context.Context, s *Session, resume bool) (*Sess
 		if u := pi.RedirectURL(); u != "" {
 			s.ContinueURL = u
 		} else {
-			s.ContinueURL = c.handoffURL(s)
+			s.ContinueURL = c.handoffURL(c.DB, s)
 		}
 		s.Messages = []Message{{Type: MsgError, Code: "requires_3ds", Content: "The bank requires the buyer to verify this payment.", Severity: SevBuyerInput}}
 		if err := saveSession(ctx, c.DB, s); err != nil {
@@ -271,12 +308,39 @@ func (c *Core) chargeStripe(ctx context.Context, s *Session, resume bool) (*Sess
 
 func (c *Core) chargeX402(ctx context.Context, s *Session, pay *PaymentInput, resume bool) (*Session, *Problem) {
 	if resume || pay == nil || pay.X402Settle == nil {
-		// The x402 payload is not stored: an interrupted settlement cannot be
-		// replayed. The facilitator receipt is reconciled by the x402 collectors.
+		// Check whether an on-chain x402 payment for this session already settled
+		// before a crash (so money is never silently lost).
+		var receiptID int64
+		var state string
+		var txHash sql.NullString
+		err := c.DB.QueryRowContext(ctx, `SELECT id, state, tx_hash FROM payment_receipts
+			WHERE route_target = ? AND state IN ('settled', 'settlement_pending') ORDER BY id DESC LIMIT 1`,
+			"mcp:commerce:"+s.ID).Scan(&receiptID, &state, &txHash)
+		if err == nil {
+			if state == "settled" {
+				if s.Meta.Extra == nil {
+					s.Meta.Extra = map[string]string{}
+				}
+				s.Meta.Extra["x402_receipt_id"] = strconv.FormatInt(receiptID, 10)
+				s.PaymentIntentID = "x402:" + txHash.String
+				s.ChargeID = txHash.String
+				if err := c.step(ctx, s, StepMarkPaid); err != nil {
+					c.recordX402Refund(ctx, receiptID, "order_failed_after_x402_settle")
+					return nil, internalError("session store unavailable")
+				}
+				return c.markPaid(ctx, s)
+			}
+			// Still settlement_pending: wait if payload still being reconciled, else cancel.
+			var payloadCount int
+			_ = c.DB.QueryRowContext(ctx, `SELECT count(*) FROM receipt_payloads WHERE receipt_id = ?`, receiptID).Scan(&payloadCount)
+			if payloadCount > 0 {
+				return c.stall(ctx, s, "x402 settlement pending", fmt.Errorf("receipt %d settlement_pending", receiptID))
+			}
+		}
 		_ = recordFailure(ctx, c.DB, s, "mark_paid_failed", "x402 settlement interrupted", map[string]string{"order": s.UpstreamOrderID})
 		return c.declined(ctx, s, "x402_interrupted")
 	}
-	ref, p := pay.X402Settle(ctx, s)
+	ref, receiptID, p := pay.X402Settle(ctx, s)
 	if p != nil {
 		if s.UpstreamOrderID != "" {
 			_ = c.Backend.Orders().CancelOrder(ctx, s, s.UpstreamOrderID)
@@ -288,12 +352,44 @@ func (c *Core) chargeX402(ctx context.Context, s *Session, pay *PaymentInput, re
 		_ = saveSession(ctx, c.DB, s)
 		return nil, p
 	}
+	if receiptID > 0 {
+		if s.Meta.Extra == nil {
+			s.Meta.Extra = map[string]string{}
+		}
+		s.Meta.Extra["x402_receipt_id"] = strconv.FormatInt(receiptID, 10)
+	}
 	s.PaymentIntentID = "x402:" + ref
 	s.ChargeID = ref
 	if err := c.step(ctx, s, StepMarkPaid); err != nil {
+		if receiptID > 0 {
+			c.recordX402Refund(ctx, receiptID, "order_failed_after_x402_settle")
+		}
 		return nil, internalError("session store unavailable")
 	}
 	return c.markPaid(ctx, s)
+}
+
+func (c *Core) recordX402Refund(ctx context.Context, receiptID int64, reason string) {
+	if receiptID <= 0 {
+		return
+	}
+	_ = c.DB.Tx(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
+		var network, asset, payer, amount string
+		var txHash sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT network, asset, payer_address, amount_atomic, tx_hash FROM payment_receipts WHERE id=?`, receiptID).
+			Scan(&network, &asset, &payer, &amount, &txHash)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO refund_ledger (receipt_id, network, asset, payer_address, amount_atomic, original_tx, reason, status, created_at)
+			VALUES (?,?,?,?,?,?,?,'refund_due',?) ON CONFLICT(receipt_id) DO NOTHING`,
+			receiptID, network, asset, payer, amount, txHash, reason, store.Now())
+		if err != nil {
+			return err
+		}
+		_, _ = tx.ExecContext(ctx, `UPDATE retry_vouchers SET status='moved_to_refund', lease_expires_at=0 WHERE receipt_id=? AND status IN ('active', 'redeeming')`, receiptID)
+		return nil
+	})
 }
 
 // markPaid is step 4 plus the local order and the order_create event.
@@ -322,20 +418,64 @@ func (c *Core) markPaid(ctx context.Context, s *Session) (*Session, *Problem) {
 }
 
 // refundDeleted handles an order deleted on the CMS side after the charge (SPEC
-// §5.5 step 5): refund in Stripe, or raise a failed_fulfillments incident.
+// §5.5 step 5) as well as compensation resumed after a crashed Cancel(): cancel
+// or refund in Stripe, cancel any remaining upstream order, or raise a
+// failed_fulfillments incident.
 func (c *Core) refundDeleted(ctx context.Context, s *Session) (*Session, *Problem) {
 	s.SagaStep = StepCompensating
 	_ = c.persist(ctx, s)
 	if c.Stripe != nil && strings.HasPrefix(s.PaymentIntentID, "pi_") {
 		cctx, cancel := context.WithTimeout(ctx, callTimeout)
-		err := c.Stripe.Refund(cctx, s.PaymentIntentID, "requested_by_customer")
+		pi, gerr := c.Stripe.GetPaymentIntent(cctx, s.PaymentIntentID)
 		cancel()
-		if err != nil {
-			_ = recordFailure(ctx, c.DB, s, "auto_refund_failed", err.Error(), map[string]string{"order": s.UpstreamOrderID, "payment_intent": s.PaymentIntentID})
-			return c.stall(ctx, s, "refund after deleted order", err)
+		var compErr error
+		switch {
+		case gerr == nil && pi != nil && (pi.Status == "canceled" || pi.IsRefunded()):
+			// Already canceled or refunded.
+		case gerr == nil && pi != nil && pi.Status != "succeeded":
+			cctx2, cancel2 := context.WithTimeout(ctx, callTimeout)
+			_, cerr := c.Stripe.Cancel(cctx2, s.PaymentIntentID)
+			cancel2()
+			if cerr != nil {
+				cctx3, cancel3 := context.WithTimeout(ctx, callTimeout)
+				pi2, gerr2 := c.Stripe.GetPaymentIntent(cctx3, s.PaymentIntentID)
+				cancel3()
+				if gerr2 == nil && pi2 != nil && pi2.Status == "succeeded" && !pi2.IsRefunded() {
+					rctx, rcancel := context.WithTimeout(ctx, callTimeout)
+					compErr = c.Stripe.Refund(rctx, s.PaymentIntentID, "requested_by_customer")
+					rcancel()
+				} else if gerr2 != nil || pi2 == nil || pi2.Status != "canceled" {
+					compErr = cerr
+				}
+			}
+		default:
+			rctx, rcancel := context.WithTimeout(ctx, callTimeout)
+			compErr = c.Stripe.Refund(rctx, s.PaymentIntentID, "requested_by_customer")
+			rcancel()
 		}
+		if compErr != nil {
+			_ = recordFailure(ctx, c.DB, s, "auto_refund_failed", compErr.Error(), map[string]string{"order": s.UpstreamOrderID, "payment_intent": s.PaymentIntentID})
+			return c.stall(ctx, s, "refund after deleted order", compErr)
+		}
+	} else if strings.HasPrefix(s.PaymentIntentID, "x402:") {
+		var receiptID int64
+		if s.Meta.Extra != nil && s.Meta.Extra["x402_receipt_id"] != "" {
+			receiptID, _ = strconv.ParseInt(s.Meta.Extra["x402_receipt_id"], 10, 64)
+		}
+		if receiptID == 0 {
+			_ = c.DB.QueryRowContext(ctx, `SELECT id FROM payment_receipts WHERE route_target = ? AND state = 'settled' ORDER BY id DESC LIMIT 1`, "mcp:commerce:"+s.ID).Scan(&receiptID)
+		}
+		if receiptID > 0 {
+			c.recordX402Refund(ctx, receiptID, "order_deleted_after_x402_payment")
+		}
+		_ = recordFailure(ctx, c.DB, s, "auto_refund_failed", "order deleted after x402 payment; recorded in refund_ledger", map[string]string{"order": s.UpstreamOrderID, "payment": s.PaymentIntentID})
 	} else {
 		_ = recordFailure(ctx, c.DB, s, "auto_refund_failed", "order deleted after a non-Stripe payment", map[string]string{"order": s.UpstreamOrderID, "payment": s.PaymentIntentID})
+	}
+	if s.UpstreamOrderID != "" && c.Backend.Orders() != nil {
+		octx, ocancel := context.WithTimeout(ctx, callTimeout)
+		_ = c.Backend.Orders().CancelOrder(octx, s, s.UpstreamOrderID)
+		ocancel()
 	}
 	s.State = StateCanceled
 	s.LeaseExpiresAt = 0
@@ -356,19 +496,22 @@ func (c *Core) finish(ctx context.Context, s *Session) (*Session, *Problem) {
 	now := store.Now()
 	o := &Order{OrderID: newID("ord_"), SessionID: s.ID, UpstreamOrderID: s.UpstreamOrderID, Protocol: s.Protocol,
 		Status: OrderProcessing, Totals: s.Totals}
-	s.State = StateCompleted
-	s.SagaStep = StepDone
-	s.CompletedAt = now
-	s.LeaseExpiresAt = 0
-	s.SPTToken = ""
-	s.Messages = nil
-	s.Meta.OrderPermalink = c.base() + "/_agentgate/orders/" + o.OrderID
+	// Mutate a shallow copy so that if the commit fails, s remains in
+	// StateProcessing/StepMarkPaid and is never returned as completed without an order.
+	next := *s
+	next.State = StateCompleted
+	next.SagaStep = StepDone
+	next.CompletedAt = now
+	next.LeaseExpiresAt = 0
+	next.SPTToken = ""
+	next.Messages = nil
+	next.Meta.OrderPermalink = c.base() + "/_agentgate/orders/" + o.OrderID
 	err := c.DB.Tx(ctx, func(tx *sql.Tx) error {
 		if existing, err := loadOrder(ctx, tx, "checkout_session_id", s.ID); err != nil {
 			return err
 		} else if existing != nil {
 			o = existing
-			s.Meta.OrderPermalink = c.base() + "/_agentgate/orders/" + o.OrderID
+			next.Meta.OrderPermalink = c.base() + "/_agentgate/orders/" + o.OrderID
 		} else if err := saveOrder(ctx, tx, o); err != nil {
 			return err
 		}
@@ -383,18 +526,19 @@ func (c *Core) finish(ctx context.Context, s *Session) (*Session, *Problem) {
 				}
 			}
 		}
-		if err := saveSession(ctx, tx, s); err != nil {
+		if err := saveSession(ctx, tx, &next); err != nil {
 			return err
 		}
 		if c.Events != nil {
-			return c.Events(ctx, tx, s, o, "order.created")
+			return c.Events(ctx, tx, &next, o, "order.created")
 		}
 		return nil
 	})
 	if err != nil {
 		c.Log.Error("commerce: order paid but finalization failed; the reconciler will retry", zap.String("session", s.ID), zap.Error(err))
-		return s, nil
+		return nil, unavailable("order paid; finalization is being retried", 5)
 	}
+	*s = next
 	s.Order = o
 	c.Log.Info("commerce: order placed", zap.String("session", s.ID), zap.String("order", o.OrderID),
 		zap.String("upstream_order", s.UpstreamOrderID), zap.String("protocol", s.Protocol))
@@ -425,7 +569,7 @@ func (c *Core) Reconcile(ctx context.Context) error {
 			return ctx.Err()
 		}
 		// Claim the session by extending its lease (single writer).
-		res, err := c.DB.ExecContext(ctx, `UPDATE checkout_sessions SET lease_expires_at = ? WHERE id = ?
+		res, err := c.DB.ExecContext(ctx, `UPDATE checkout_sessions SET lease_expires_at = ?, version = version + 1 WHERE id = ?
 			AND ((internal_state = 'processing' AND coalesce(lease_expires_at, 0) < ?) OR internal_state = 'escalated')`, now+sagaLease, id, now)
 		if err != nil {
 			return err
@@ -456,7 +600,7 @@ func (s *Session) Backend() string { return "" }
 func (c *Core) checkEscalated(ctx context.Context, s *Session) {
 	defer func() {
 		if s.State == StateEscalated {
-			_, _ = c.DB.ExecContext(ctx, `UPDATE checkout_sessions SET lease_expires_at = NULL WHERE id = ?`, s.ID)
+			_, _ = c.DB.ExecContext(ctx, `UPDATE checkout_sessions SET lease_expires_at = NULL, version = version + 1 WHERE id = ?`, s.ID)
 		}
 	}()
 	if c.Stripe == nil || !strings.HasPrefix(s.PaymentIntentID, "pi_") {
@@ -468,10 +612,17 @@ func (c *Core) checkEscalated(ctx context.Context, s *Session) {
 	if err != nil {
 		return
 	}
+	if pi.IsRefunded() {
+		_, _ = c.declined(ctx, s, "payment_refunded")
+		return
+	}
 	switch pi.Status {
 	case "succeeded", "requires_capture":
 		s.State = StateProcessing
 		s.SagaStep = StepCharge
+		if err := saveSession(ctx, c.DB, s); err != nil {
+			return
+		}
 		_, _ = c.runSaga(ctx, s, nil, true)
 	case "canceled", "requires_payment_method":
 		_, _ = c.declined(ctx, s, pi.Status)
@@ -492,6 +643,101 @@ func (c *Core) OrderByID(ctx context.Context, id string) (*Order, *Session) {
 	}
 	s, _ := loadSession(ctx, c.DB, o.SessionID)
 	return o, s
+}
+
+// RetryFailedFulfillments retries unresolved rows in failed_fulfillments
+// (auto_refund_failed, cancel_hold_failed, mark_paid_failed) and marks resolved
+// incidents so pii_scrubber can clean them up.
+func (c *Core) RetryFailedFulfillments(ctx context.Context) error {
+	now := store.Now()
+	rows, err := c.DB.QueryContext(ctx, `SELECT id, checkout_session_id, payment_intent_id, stage, retry_count
+		FROM failed_fulfillments WHERE resolved = 0 AND next_retry_at <= ? ORDER BY id LIMIT 50`, now)
+	if err != nil {
+		return err
+	}
+	type item struct {
+		id      int64
+		sessID  string
+		piID    string
+		stage   string
+		retries int
+	}
+	var due []item
+	for rows.Next() {
+		var it item
+		if rows.Scan(&it.id, &it.sessID, &it.piID, &it.stage, &it.retries) == nil {
+			due = append(due, it)
+		}
+	}
+	rows.Close()
+	for _, it := range due {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var resolved bool
+		var lastErr string
+		switch it.stage {
+		case "auto_refund_failed":
+			if c.Stripe != nil && strings.HasPrefix(it.piID, "pi_") {
+				cctx, cancel := context.WithTimeout(ctx, callTimeout)
+				rerr := c.Stripe.Refund(cctx, it.piID, "requested_by_customer")
+				cancel()
+				if rerr == nil {
+					resolved = true
+				} else {
+					var se *StripeError
+					if errorsAs(rerr, &se) && se.Obj.Code == "charge_already_refunded" {
+						resolved = true
+					} else {
+						lastErr = rerr.Error()
+					}
+				}
+			} else if strings.HasPrefix(it.piID, "x402:") {
+				// x402 refunds are tracked in refund_ledger; mark resolved once present.
+				resolved = true
+			}
+		case "cancel_hold_failed":
+			if c.Stripe != nil && strings.HasPrefix(it.piID, "pi_") {
+				cctx, cancel := context.WithTimeout(ctx, callTimeout)
+				_, cerr := c.Stripe.Cancel(cctx, it.piID)
+				if cerr == nil {
+					resolved = true
+				} else if pi, gerr := c.Stripe.GetPaymentIntent(cctx, it.piID); gerr == nil && pi != nil {
+					switch pi.Status {
+					case "canceled":
+						resolved = true
+					case "succeeded":
+						if rerr := c.Stripe.Refund(cctx, it.piID, "requested_by_customer"); rerr == nil {
+							resolved = true
+						} else {
+							lastErr = rerr.Error()
+						}
+					default:
+						lastErr = cerr.Error()
+					}
+				} else {
+					lastErr = cerr.Error()
+				}
+				cancel()
+			}
+		case "mark_paid_failed":
+			if s, err := loadSession(ctx, c.DB, it.sessID); err == nil && (s == nil || s.State == StateCompleted || s.State == StateCanceled) {
+				resolved = true
+			}
+		}
+		if resolved {
+			_, _ = c.DB.ExecContext(ctx, `UPDATE failed_fulfillments SET resolved = 1, resolved_at = ? WHERE id = ?`, store.Now(), it.id)
+			continue
+		}
+		n := it.retries + 1
+		backoff := int64(300) << min(n-1, 6)
+		if backoff > 6*3600 {
+			backoff = 6 * 3600
+		}
+		_, _ = c.DB.ExecContext(ctx, `UPDATE failed_fulfillments SET retry_count = ?, next_retry_at = ?, last_error = ? WHERE id = ?`,
+			n, store.Now()+backoff, lastErr, it.id)
+	}
+	return nil
 }
 
 // itoa is strconv.FormatInt for int64.

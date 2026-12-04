@@ -10,6 +10,7 @@ import (
 
 	"github.com/ronskii2/agentgate/internal/config"
 	"github.com/ronskii2/agentgate/internal/sidecar"
+	"github.com/ronskii2/agentgate/internal/upstream"
 )
 
 func init() {
@@ -24,7 +25,9 @@ func init() {
 func runInit(args []string, out io.Writer) int {
 	fs := newFlags("init", out, "--domain DOMAIN [flags]")
 	var domains multiFlag
+	var paidPaths multiFlag
 	fs.Var(&domains, "domain", "site domain (repeatable or comma-separated)")
+	fs.Var(&paidPaths, "paid-path", "sidecar: paid x402 path to forward to AgentGate (repeatable or comma-separated)")
 	mode := fs.String("mode", config.ModeFrontProxy, "front_proxy or sidecar")
 	server := fs.String("server", "nginx", "sidecar web server: nginx, apache, litespeed")
 	profile := fs.String("profile", "docs", "site profile: api, store, docs, wordpress")
@@ -81,25 +84,43 @@ func runInit(args []string, out io.Writer) int {
 
 	tokenFile := ""
 	if *mode == config.ModeSidecar && *server != "nginx" {
-		tok, err := sidecar.NewBypassToken()
-		if err != nil {
-			fmt.Fprintln(out, styleErr.Render("error:"), err)
-			return 1
+		// Never overwrite an existing internal-bypass.token without --force,
+		// otherwise a live Apache/LiteSpeed server immediately fails with 508.
+		dataTokFile := filepath.Join(*dataDir, "internal-bypass.token")
+		outTokFile := filepath.Join(*outDir, "internal-bypass.token")
+		var tok string
+		if !*force {
+			for _, cand := range []string{dataTokFile, outTokFile} {
+				if existing := upstream.ReadBypassToken(cand); len(existing) >= 32 {
+					tok = existing
+					tokenFile = cand
+					fmt.Fprintf(out, "%s %s exists (reusing existing token; use --force to rotate)\n", styleWarn.Render("skip"), cand)
+					break
+				}
+			}
 		}
-		tokenFile = filepath.Join(*dataDir, "internal-bypass.token")
-		if err := os.MkdirAll(*dataDir, 0o750); err != nil || os.WriteFile(tokenFile, []byte(tok+"\n"), 0o600) != nil {
-			tokenFile = filepath.Join(*outDir, "internal-bypass.token")
-			if !write("internal-bypass.token", tok+"\n", 0o600) {
+		if tok == "" {
+			var err error
+			tok, err = sidecar.NewBypassToken()
+			if err != nil {
+				fmt.Fprintln(out, styleErr.Render("error:"), err)
 				return 1
 			}
-		} else {
-			fmt.Fprintf(out, "%s %s\n", styleOK.Render("wrote"), tokenFile)
+			tokenFile = dataTokFile
+			if err := os.MkdirAll(*dataDir, 0o750); err != nil || os.WriteFile(tokenFile, []byte(tok+"\n"), 0o600) != nil {
+				tokenFile = outTokFile
+				if !write("internal-bypass.token", tok+"\n", 0o600) {
+					return 1
+				}
+			} else {
+				fmt.Fprintf(out, "%s %s\n", styleOK.Render("wrote"), tokenFile)
+			}
 		}
 		if abs, err := filepath.Abs(tokenFile); err == nil {
 			tokenFile = abs
 		}
 		files, err := sidecar.GenerateFiles(sidecar.Params{Server: *server, Domains: domains, BypassToken: tok,
-			MCPPath: "/mcp", FeedPath: "/_agentgate/feeds/acp.ndjson.gz", DocumentRoot: *docRoot})
+			MCPPath: "/mcp", FeedPath: "/_agentgate/feeds/acp.ndjson.gz", PaidPaths: paidPaths, DocumentRoot: *docRoot})
 		if err != nil {
 			fmt.Fprintln(out, styleErr.Render("error:"), err)
 			return 1
@@ -111,7 +132,7 @@ func runInit(args []string, out io.Writer) int {
 		}
 	} else if *mode == config.ModeSidecar {
 		files, err := sidecar.GenerateFiles(sidecar.Params{Server: "nginx", Domains: domains,
-			MCPPath: "/mcp", FeedPath: "/_agentgate/feeds/acp.ndjson.gz", DocumentRoot: *docRoot})
+			MCPPath: "/mcp", FeedPath: "/_agentgate/feeds/acp.ndjson.gz", PaidPaths: paidPaths, DocumentRoot: *docRoot})
 		if err != nil {
 			fmt.Fprintln(out, styleErr.Render("error:"), err)
 			return 1
@@ -163,7 +184,7 @@ global:
   mode: "{{.Mode}}"
   sidecar_listen: "127.0.0.1:8787"
   data_dir: "{{.DataDir}}"
-  admin_socket: "unix//run/agentgate/admin.sock"
+  admin_socket: "unix//run/agentgate/admin.sock|0600"
   metrics_listen: "127.0.0.1:9187"
   trusted_proxies:
     - "127.0.0.1/32"

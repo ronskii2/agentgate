@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	stdpath "path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -177,10 +178,7 @@ func (s *Syncer) collect(ctx context.Context) ([]pageRef, error) {
 			if err != nil || (u.IsAbs() && !s.ownHost(u.Hostname())) {
 				continue
 			}
-			p := u.EscapedPath()
-			if p == "" {
-				p = "/"
-			}
+			p := cleanSitemapPath(u.Path)
 			if dedup[p] || strings.HasSuffix(strings.ToLower(p), ".md") {
 				continue
 			}
@@ -268,17 +266,39 @@ func MirrorPath(p string) string {
 	return t + ".md"
 }
 
+func cleanSitemapPath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	hadSlash := strings.HasSuffix(p, "/")
+	c := stdpath.Clean("/" + p)
+	if hadSlash && c != "/" {
+		return c + "/"
+	}
+	return c
+}
+
 func (s *Syncer) syncPage(ctx context.Context, ref pageRef) string {
 	log := s.Log
-	var oldHash, upstreamETag string
-	_ = s.DB.QueryRowContext(ctx, "SELECT content_hash FROM resources WHERE path = ?", ref.path).Scan(&oldHash)
+	var oldHash, oldPolicy, upstreamETag string
+	errRow := s.DB.QueryRowContext(ctx, "SELECT content_hash, access_policy FROM resources WHERE path = ?", ref.path).Scan(&oldHash, &oldPolicy)
+	policy := "public"
+	if s.Policy != nil {
+		policy = s.Policy(ref.path)
+	}
+	// Always sync access_policy even if the origin returns 304, unchanged HTML, or fails,
+	// so newly-protected x402 pages never remain stale as public.
+	if errRow == nil && oldPolicy != policy {
+		_, _ = s.DB.ExecContext(ctx, "UPDATE resources SET access_policy = ?, updated_at = ? WHERE path = ?", policy, time.Now().Unix(), ref.path)
+	}
 	upstreamETag, _, _ = s.DB.GetKV(ctx, "upstream_etag:"+ref.path)
 
 	hdr := http.Header{"Accept": {"text/html"}}
 	if upstreamETag != "" && oldHash != "" {
 		hdr.Set("If-None-Match", upstreamETag)
 	}
-	resp, err := s.Upstream.Get(ctx, ref.path, hdr)
+	reqPath := (&url.URL{Path: ref.path}).EscapedPath()
+	resp, err := s.Upstream.Get(ctx, reqPath, hdr)
 	if err != nil {
 		if log != nil {
 			log.Debug("page fetch failed", zap.String("path", ref.path), zap.Error(err))
@@ -307,10 +327,6 @@ func (s *Syncer) syncPage(ctx context.Context, ref pageRef) string {
 	page := Convert(body, pageURL)
 
 	native := s.isNativeMD(ctx, ref.path)
-	policy := "public"
-	if s.Policy != nil {
-		policy = s.Policy(ref.path)
-	}
 	canonical := pageURL.String()
 	if page.Canonical != "" {
 		if cu, err := url.Parse(page.Canonical); err == nil && cu.IsAbs() && s.ownHost(cu.Hostname()) {

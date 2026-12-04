@@ -17,10 +17,13 @@ type execer interface {
 	QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error)
 }
 
+// errSessionConflict is returned when a concurrent writer modified the session.
+var errSessionConflict = errors.New("checkout session modified concurrently")
+
 const sessionCols = `id, protocol, actor_key_hash, internal_state, saga_step, currency, line_items_json, buyer_json,
 	shipping_address_json, fulfillment_options_json, selected_fulfillment_id, totals_json, messages_json, continue_url,
 	upstream_cart_token, upstream_order_id, payment_provider, payment_intent_id, stripe_charge_id, pii_redacted,
-	lease_expires_at, expires_at, completed_at, created_at, updated_at, payment_attempt, spt_token, meta_json, webhook_target`
+	lease_expires_at, expires_at, completed_at, created_at, updated_at, payment_attempt, spt_token, meta_json, webhook_target, version`
 
 func scanSession(row interface{ Scan(...any) error }) (*Session, error) {
 	var s Session
@@ -30,7 +33,7 @@ func scanSession(row interface{ Scan(...any) error }) (*Session, error) {
 	var redacted int
 	err := row.Scan(&s.ID, &s.Protocol, &s.ActorHash, &s.State, &s.SagaStep, &s.Currency, &lines, &buyer, &ship, &opts, &sel,
 		&totals, &msgs, &cont, &cart, &upOrder, &provider, &pi, &ch, &redacted, &lease, &s.ExpiresAt, &completed,
-		&s.CreatedAt, &s.UpdatedAt, &s.PaymentAttempt, &spt, &meta, &hook)
+		&s.CreatedAt, &s.UpdatedAt, &s.PaymentAttempt, &spt, &meta, &hook, &s.Version)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +88,8 @@ func mustJSON(v any) string {
 	return string(b)
 }
 
-// saveSession inserts or replaces the session row.
+// saveSession inserts a new session (Version == 0) or updates an existing row with
+// optimistic locking on Version so concurrent mutations cannot overwrite each other.
 func saveSession(ctx context.Context, q execer, s *Session) error {
 	s.UpdatedAt = store.Now()
 	if s.CreatedAt == 0 {
@@ -116,23 +120,38 @@ func saveSession(ctx context.Context, q execer, s *Session) error {
 	if s.PIIRedacted {
 		redacted = 1
 	}
-	_, err := q.ExecContext(ctx, `INSERT INTO checkout_sessions (`+sessionCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(id) DO UPDATE SET internal_state=excluded.internal_state, saga_step=excluded.saga_step,
-		currency=excluded.currency, line_items_json=excluded.line_items_json, buyer_json=excluded.buyer_json,
-		shipping_address_json=excluded.shipping_address_json, fulfillment_options_json=excluded.fulfillment_options_json,
-		selected_fulfillment_id=excluded.selected_fulfillment_id, totals_json=excluded.totals_json,
-		messages_json=excluded.messages_json, continue_url=excluded.continue_url, upstream_cart_token=excluded.upstream_cart_token,
-		upstream_order_id=excluded.upstream_order_id, payment_provider=excluded.payment_provider,
-		payment_intent_id=excluded.payment_intent_id, stripe_charge_id=excluded.stripe_charge_id,
-		pii_redacted=excluded.pii_redacted, lease_expires_at=excluded.lease_expires_at, expires_at=excluded.expires_at,
-		completed_at=excluded.completed_at, updated_at=excluded.updated_at, payment_attempt=excluded.payment_attempt,
-		spt_token=excluded.spt_token, meta_json=excluded.meta_json, webhook_target=excluded.webhook_target`,
-		s.ID, s.Protocol, s.ActorHash, s.State, s.SagaStep, strings.ToUpper(s.Currency), mustJSON(lines), buyer, ship,
+	if s.Version == 0 {
+		_, err := q.ExecContext(ctx, `INSERT INTO checkout_sessions (`+sessionCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			s.ID, s.Protocol, s.ActorHash, s.State, s.SagaStep, strings.ToUpper(s.Currency), mustJSON(lines), buyer, ship,
+			mustJSON(opts), sel, mustJSON(s.Totals), mustJSON(msgs), nullable(s.ContinueURL), nullable(s.CartToken),
+			nullable(s.UpstreamOrderID), nullable(s.PaymentProvider), nullable(s.PaymentIntentID), nullable(s.ChargeID),
+			redacted, nullInt(s.LeaseExpiresAt), s.ExpiresAt, nullInt(s.CompletedAt), s.CreatedAt, s.UpdatedAt,
+			s.PaymentAttempt, nullable(s.SPTToken), mustJSON(s.Meta), nullable(s.WebhookTarget), 1)
+		if err != nil {
+			return err
+		}
+		s.Version = 1
+		return nil
+	}
+	res, err := q.ExecContext(ctx, `UPDATE checkout_sessions SET internal_state=?, saga_step=?,
+		currency=?, line_items_json=?, buyer_json=?, shipping_address_json=?, fulfillment_options_json=?,
+		selected_fulfillment_id=?, totals_json=?, messages_json=?, continue_url=?, upstream_cart_token=?,
+		upstream_order_id=?, payment_provider=?, payment_intent_id=?, stripe_charge_id=?,
+		pii_redacted=?, lease_expires_at=?, expires_at=?, completed_at=?, updated_at=?, payment_attempt=?,
+		spt_token=?, meta_json=?, webhook_target=?, version=version+1 WHERE id=? AND version=?`,
+		s.State, s.SagaStep, strings.ToUpper(s.Currency), mustJSON(lines), buyer, ship,
 		mustJSON(opts), sel, mustJSON(s.Totals), mustJSON(msgs), nullable(s.ContinueURL), nullable(s.CartToken),
 		nullable(s.UpstreamOrderID), nullable(s.PaymentProvider), nullable(s.PaymentIntentID), nullable(s.ChargeID),
-		redacted, nullInt(s.LeaseExpiresAt), s.ExpiresAt, nullInt(s.CompletedAt), s.CreatedAt, s.UpdatedAt,
-		s.PaymentAttempt, nullable(s.SPTToken), mustJSON(s.Meta), nullable(s.WebhookTarget))
-	return err
+		redacted, nullInt(s.LeaseExpiresAt), s.ExpiresAt, nullInt(s.CompletedAt), s.UpdatedAt,
+		s.PaymentAttempt, nullable(s.SPTToken), mustJSON(s.Meta), nullable(s.WebhookTarget), s.ID, s.Version)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errSessionConflict
+	}
+	s.Version++
+	return nil
 }
 
 // countOpenSessions counts non-terminal sessions of an actor (SPEC §5.5 quota).
@@ -169,31 +188,35 @@ func loadOffer(ctx context.Context, q execer, id string) (*Offer, error) {
 	return &o, nil
 }
 
-// ListOffers returns all offers ordered by offer_id.
+// ListOffers returns all offers ordered by offer_id in a single query (no N+1).
 func ListOffers(ctx context.Context, db *store.DB) ([]Offer, error) {
-	rows, err := db.QueryContext(ctx, `SELECT offer_id FROM offers ORDER BY offer_id`)
+	rows, err := db.QueryContext(ctx, `SELECT offer_id, sku, gtin, parent_group_id, title, description, brand, category, price_minor,
+		currency, availability, stock_qty, item_condition, fulfillment_kind, attributes_json, images_json, source_url, checkout_url
+		FROM offers ORDER BY offer_id`)
 	if err != nil {
 		return nil, err
 	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
-		}
-	}
-	rows.Close()
+	defer rows.Close()
 	var out []Offer
-	for _, id := range ids {
-		o, err := loadOffer(ctx, db, id)
-		if err != nil {
+	for rows.Next() {
+		var o Offer
+		var sku, gtin, parent, brand, cat, checkout sql.NullString
+		var stock sql.NullInt64
+		var attrs, imgs string
+		if err := rows.Scan(&o.OfferID, &sku, &gtin, &parent, &o.Title, &o.Description, &brand, &cat,
+			&o.PriceMinor, &o.Currency, &o.Availability, &stock, &o.Condition, &o.FulfillmentKind, &attrs, &imgs, &o.SourceURL, &checkout); err != nil {
 			return nil, err
 		}
-		if o != nil {
-			out = append(out, *o)
+		o.SKU, o.GTIN, o.ParentGroupID, o.Brand, o.Category, o.CheckoutURL = sku.String, gtin.String, parent.String, brand.String, cat.String, checkout.String
+		if stock.Valid {
+			v := stock.Int64
+			o.StockQty = &v
 		}
+		_ = json.Unmarshal([]byte(attrs), &o.Attributes)
+		_ = json.Unmarshal([]byte(imgs), &o.Images)
+		out = append(out, o)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // ReplaceOffers stores a full catalog snapshot: offers absent from the snapshot
@@ -203,10 +226,60 @@ func ReplaceOffers(ctx context.Context, db *store.DB, offers []Offer) (int, erro
 	err := db.Tx(ctx, func(tx *sql.Tx) error {
 		seen := map[string]bool{}
 		for _, o := range offers {
-			if o.OfferID == "" || seen[o.OfferID] {
+			if o.OfferID != "" {
+				seen[o.OfferID] = true
+			}
+		}
+		// Remove stale offers (and clear SKUs on retained reserved/existing offers)
+		// BEFORE upserting so recreated products or reassigned SKUs never hit the
+		// unique non-empty SKU index.
+		rows, err := tx.QueryContext(ctx, `SELECT offer_id FROM offers`)
+		if err != nil {
+			return err
+		}
+		var stale []string
+		for rows.Next() {
+			var id string
+			if rows.Scan(&id) == nil && !seen[id] {
+				stale = append(stale, id)
+			}
+		}
+		rows.Close()
+		for _, id := range stale {
+			var reserved int
+			_ = tx.QueryRowContext(ctx, `SELECT count(*) FROM stock_reservations WHERE offer_id = ? AND status = 'active'`, id).Scan(&reserved)
+			if reserved > 0 {
+				if _, err := tx.ExecContext(ctx, `UPDATE offers SET availability = 'out_of_stock', sku = NULL, updated_at = ? WHERE offer_id = ?`, now, id); err != nil {
+					return err
+				}
 				continue
 			}
-			seen[o.OfferID] = true
+			if _, err := tx.ExecContext(ctx, `DELETE FROM offers WHERE offer_id = ?`, id); err != nil {
+				return err
+			}
+		}
+		// Clear SKUs on remaining rows before re-populating so SKU swaps between
+		// existing offer_ids cannot collide mid-batch.
+		if _, err := tx.ExecContext(ctx, `UPDATE offers SET sku = NULL WHERE sku IS NOT NULL`); err != nil {
+			return err
+		}
+		inserted := map[string]bool{}
+		usedSKU := map[string]bool{}
+		for _, o := range offers {
+			if o.OfferID == "" || inserted[o.OfferID] {
+				continue
+			}
+			inserted[o.OfferID] = true
+			// Variations or JSON-LD offers may inherit a duplicate parent SKU; keep
+			// the first owner and leave subsequent duplicates empty to satisfy the
+			// unique non-empty SKU constraint without aborting the sync.
+			if o.SKU != "" {
+				if usedSKU[o.SKU] {
+					o.SKU = ""
+				} else {
+					usedSKU[o.SKU] = true
+				}
+			}
 			if o.Availability == "" {
 				o.Availability = "in_stock"
 			}
@@ -241,31 +314,6 @@ func ReplaceOffers(ctx context.Context, db *store.DB, offers []Offer) (int, erro
 				nullable(o.Category), o.PriceMinor, strings.ToUpper(o.Currency), o.Availability, stock, o.Condition, o.FulfillmentKind,
 				mustJSON(attrs), mustJSON(imgs), o.SourceURL, nullable(o.CheckoutURL), now)
 			if err != nil {
-				return err
-			}
-		}
-		rows, err := tx.QueryContext(ctx, `SELECT offer_id FROM offers`)
-		if err != nil {
-			return err
-		}
-		var stale []string
-		for rows.Next() {
-			var id string
-			if rows.Scan(&id) == nil && !seen[id] {
-				stale = append(stale, id)
-			}
-		}
-		rows.Close()
-		for _, id := range stale {
-			var reserved int
-			_ = tx.QueryRowContext(ctx, `SELECT count(*) FROM stock_reservations WHERE offer_id = ? AND status = 'active'`, id).Scan(&reserved)
-			if reserved > 0 {
-				if _, err := tx.ExecContext(ctx, `UPDATE offers SET availability = 'out_of_stock', updated_at = ? WHERE offer_id = ?`, now, id); err != nil {
-					return err
-				}
-				continue
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM offers WHERE offer_id = ?`, id); err != nil {
 				return err
 			}
 		}

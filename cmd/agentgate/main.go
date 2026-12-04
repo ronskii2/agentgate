@@ -15,7 +15,7 @@ import (
 	"github.com/ronskii2/agentgate/internal/cli"
 	_ "github.com/ronskii2/agentgate/internal/commerce"
 	_ "github.com/ronskii2/agentgate/internal/gateway"
-	_ "github.com/ronskii2/agentgate/internal/mcpserver"
+	"github.com/ronskii2/agentgate/internal/mcpserver"
 	_ "github.com/ronskii2/agentgate/internal/pay402"
 )
 
@@ -24,6 +24,7 @@ var version = "dev"
 
 func main() {
 	caddy.CustomVersion = "AgentGate " + version
+	mcpserver.Version = version
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "help", "-h", "--help":

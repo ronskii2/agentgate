@@ -23,8 +23,10 @@ type JWK struct {
 	Y   string `json:"y,omitempty"`
 	N   string `json:"n,omitempty"`
 	E   string `json:"e,omitempty"`
-	Alg string `json:"alg,omitempty"`
-	Kid string `json:"kid,omitempty"`
+	Alg    string   `json:"alg,omitempty"`
+	Use    string   `json:"use,omitempty"`
+	KeyOps []string `json:"key_ops,omitempty"`
+	Kid    string   `json:"kid,omitempty"`
 	// D is rejected: private keys must never be configured as trusted keys.
 	D   string `json:"d,omitempty"`
 	Nbf *int64 `json:"nbf,omitempty"`
@@ -53,6 +55,21 @@ func b64(s string) ([]byte, error) { return base64.RawURLEncoding.DecodeString(s
 func (j JWK) Key() (*Key, error) {
 	if j.D != "" {
 		return nil, errors.New("JWK contains private key material")
+	}
+	if j.Use != "" && j.Use != "sig" {
+		return nil, fmt.Errorf("JWK use %q is not permitted for signatures", j.Use)
+	}
+	if len(j.KeyOps) > 0 {
+		ok := false
+		for _, op := range j.KeyOps {
+			if op == "verify" {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return nil, errors.New("JWK key_ops does not allow verify")
+		}
 	}
 	k := &Key{JWK: j}
 	switch j.Kty {

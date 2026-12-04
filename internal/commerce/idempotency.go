@@ -100,10 +100,12 @@ func canon(b *strings.Builder, v any) {
 }
 
 // idemBegin claims (scope, key). It returns a stored response to replay, or claims
-// the key for the caller who must then call idemFinish or idemAbort.
-func idemBegin(ctx context.Context, db *store.DB, scope, key, endpoint, hash string) (*IdemResponse, error) {
+// the key for the caller (returning a unique lease token) who must then call
+// idemFinish or idemAbort with that token.
+func idemBegin(ctx context.Context, db *store.DB, scope, key, endpoint, hash string) (*IdemResponse, string, error) {
 	now := store.Now()
 	var replay *IdemResponse
+	token := newID("lt_")
 	err := db.Tx(ctx, func(tx *sql.Tx) error {
 		var h string
 		var status sql.NullInt64
@@ -129,24 +131,30 @@ func idemBegin(ctx context.Context, db *store.DB, scope, key, endpoint, hash str
 			_ = json.Unmarshal([]byte(hdrs.String), &replay.Headers)
 			return nil
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO idempotency_keys (scope, idem_key, endpoint, request_hash, lease_expires_at, created_at, expires_at)
-			VALUES (?,?,?,?,?,?,?)`, scope, key, endpoint, hash, now+IdemLease, now, now+IdemTTL)
+		_, err = tx.ExecContext(ctx, `INSERT INTO idempotency_keys (scope, idem_key, endpoint, request_hash, lease_expires_at, created_at, expires_at, lease_token)
+			VALUES (?,?,?,?,?,?,?,?)`, scope, key, endpoint, hash, now+IdemLease, now, now+IdemTTL, token)
 		return err
 	})
-	return replay, err
+	if replay != nil || err != nil {
+		return replay, "", err
+	}
+	return nil, token, nil
 }
 
-// idemFinish stores the response (never a 5xx: the key is released instead).
-func idemFinish(ctx context.Context, db *store.DB, scope, key string, r IdemResponse) {
+// idemFinish stores the response (never a 5xx: the key is released instead),
+// guarded by leaseToken so a slow expired request cannot overwrite a newer one.
+func idemFinish(ctx context.Context, db *store.DB, scope, key, leaseToken string, r IdemResponse) {
 	if r.Status >= 500 {
-		idemAbort(ctx, db, scope, key)
+		idemAbort(ctx, db, scope, key, leaseToken)
 		return
 	}
-	_, _ = db.ExecContext(ctx, `UPDATE idempotency_keys SET status_code = ?, response_headers = ?, response_body = ? WHERE scope = ? AND idem_key = ?`,
-		r.Status, mustJSON(r.Headers), string(r.Body), scope, key)
+	_, _ = db.ExecContext(ctx, `UPDATE idempotency_keys SET status_code = ?, response_headers = ?, response_body = ?
+		WHERE scope = ? AND idem_key = ? AND lease_token = ? AND status_code IS NULL`,
+		r.Status, mustJSON(r.Headers), string(r.Body), scope, key, leaseToken)
 }
 
-// idemAbort releases a claimed key.
-func idemAbort(ctx context.Context, db *store.DB, scope, key string) {
-	_, _ = db.ExecContext(context.WithoutCancel(ctx), `DELETE FROM idempotency_keys WHERE scope = ? AND idem_key = ? AND status_code IS NULL`, scope, key)
+// idemAbort releases a claimed key owned by leaseToken.
+func idemAbort(ctx context.Context, db *store.DB, scope, key, leaseToken string) {
+	_, _ = db.ExecContext(context.WithoutCancel(ctx), `DELETE FROM idempotency_keys WHERE scope = ? AND idem_key = ? AND lease_token = ? AND status_code IS NULL`,
+		scope, key, leaseToken)
 }

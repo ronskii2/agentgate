@@ -262,18 +262,54 @@ func schemaJSON(sp *base.SchemaProxy) (out map[string]any) {
 	if err != nil {
 		return nil
 	}
-	var v map[string]any
+	var v any
 	if yaml.Unmarshal(y, &v) != nil {
 		return nil
 	}
-	return v
+	m, ok := sanitizeJSONValue(v).(map[string]any)
+	if !ok {
+		return nil
+	}
+	if _, err := json.Marshal(m); err != nil {
+		return nil
+	}
+	return m
+}
+
+// sanitizeJSONValue converts YAML-decoded values (which may contain map[any]any
+// from non-string YAML keys) into JSON-marshalable types so mcp.Server.AddTool
+// cannot panic.
+func sanitizeJSONValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = sanitizeJSONValue(val)
+		}
+		return out
+	case map[any]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[fmt.Sprint(k)] = sanitizeJSONValue(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, val := range x {
+			out[i] = sanitizeJSONValue(val)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 // Policy decides exposure and authorization of operations (SPEC §5.4):
 //   - only read operations are exposed by default; write and destructive ones
 //     must be listed in allow_write_ops / allow_destructive_ops (by tool name or
 //     operationId);
-//   - an operation with an x402 rule (match_mcp_tool) uses static_key;
+//   - an operation with an x402 rule (match_mcp_tool or matching HTTP match_path)
+//     uses static_key;
 //   - a free operation with an OpenAPI security block uses passthrough_bearer;
 //   - otherwise none.
 type Policy struct {
@@ -281,6 +317,8 @@ type Policy struct {
 	AllowDestructive []string
 	// RuleFor returns the x402 rule id for a tool name ("" when free).
 	RuleFor func(tool string) string
+	// RuleForOp returns the x402 rule id for an operation (tool name or HTTP route).
+	RuleForOp func(op *Operation) string
 }
 
 // Apply sets Exposed, AuthMode and RuleID on every operation.
@@ -302,7 +340,9 @@ func (p Policy) Apply(ops []*Operation) {
 		case SafetyDestructive:
 			op.Exposed = in(p.AllowDestructive, op)
 		}
-		if p.RuleFor != nil {
+		if p.RuleForOp != nil {
+			op.RuleID = p.RuleForOp(op)
+		} else if p.RuleFor != nil {
 			op.RuleID = p.RuleFor(op.ID)
 		}
 		switch {

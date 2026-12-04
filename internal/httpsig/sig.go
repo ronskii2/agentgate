@@ -73,6 +73,17 @@ func (s *Signature) Covers(name string, params ...Param) bool {
 	return false
 }
 
+// CoversAny reports whether the signature covers the component name with any
+// parameter set (for example "signature-agent" with or without ;key=...).
+func (s *Signature) CoversAny(name string) bool {
+	for _, it := range s.Input.Items {
+		if n, _ := it.Value.(string); n == name {
+			return true
+		}
+	}
+	return false
+}
+
 func paramsEqual(a Params, b []Param) bool {
 	if len(a) != len(b) {
 		return false
@@ -307,16 +318,14 @@ func authority(scheme, host string) string {
 	return h
 }
 
-// formEncode applies the application/x-www-form-urlencoded byte serializer
-// (RFC 9421 §2.2.8 refers to the HTML URL form serialization).
+// formEncode applies RFC 9421 §2.2.8 percent-encoding for @query-param values:
+// spaces are encoded as %20 (never '+').
 func formEncode(s string) string {
 	const hex = "0123456789ABCDEF"
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
-		case c == ' ':
-			b.WriteByte('+')
 		case c == '*' || c == '-' || c == '.' || c == '_' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'):
 			b.WriteByte(c)
 		default:

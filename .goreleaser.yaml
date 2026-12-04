@@ -26,7 +26,20 @@ archives:
     ids: [agentgate]
     formats: [tar.gz]
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
-    files: [LICENSE, README.md, docs/*.md, examples/**/*]
+    files:
+      - LICENSE
+      - NOTICE
+      - README.md
+      - SECURITY.md
+      - CHANGELOG.md
+      - docs/**/*.md
+      - examples/**/*.md
+      - examples/**/*.yaml
+      - examples/**/*.yml
+      - examples/**/*.json
+      - examples/**/*.sh
+      - examples/**/*.conf
+      - examples/**/.env.example
 
 checksum:
   name_template: checksums.txt

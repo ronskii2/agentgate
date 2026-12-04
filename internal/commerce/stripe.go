@@ -61,6 +61,22 @@ func (p *PaymentIntent) ChargeID() string {
 	return o.ID
 }
 
+// IsRefunded reports whether latest_charge (when expanded) indicates the charge
+// was already refunded (Stripe keeps PaymentIntent.status == "succeeded" after refund).
+func (p *PaymentIntent) IsRefunded() bool {
+	if len(p.LatestCharge) == 0 || string(p.LatestCharge) == "null" {
+		return false
+	}
+	var ch struct {
+		Refunded       bool  `json:"refunded"`
+		AmountRefunded int64 `json:"amount_refunded"`
+	}
+	if json.Unmarshal(p.LatestCharge, &ch) != nil {
+		return false
+	}
+	return ch.Refunded || ch.AmountRefunded > 0
+}
+
 // RedirectURL returns the 3DS redirect URL, if Stripe returned one.
 func (p *PaymentIntent) RedirectURL() string {
 	if p.NextAction != nil && p.NextAction.RedirectToURL != nil {
@@ -175,10 +191,11 @@ func (c *Stripe) CreatePaymentIntent(ctx context.Context, s *Session, orderID st
 	return &pi, err
 }
 
-// GetPaymentIntent retrieves a PaymentIntent.
+// GetPaymentIntent retrieves a PaymentIntent with latest_charge expanded so
+// callers can detect refunded charges.
 func (c *Stripe) GetPaymentIntent(ctx context.Context, id string) (*PaymentIntent, error) {
 	var pi PaymentIntent
-	err := c.call(ctx, http.MethodGet, "/v1/payment_intents/"+url.PathEscape(id), nil, "", &pi)
+	err := c.call(ctx, http.MethodGet, "/v1/payment_intents/"+url.PathEscape(id)+"?expand[]=latest_charge", nil, "", &pi)
 	return &pi, err
 }
 
