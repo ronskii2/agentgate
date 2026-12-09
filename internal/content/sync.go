@@ -227,6 +227,7 @@ func (s *Syncer) fetchSitemap(ctx context.Context, path string) ([]byte, error) 
 		if err != nil {
 			return nil, err
 		}
+		defer zr.Close()
 		body, err = io.ReadAll(io.LimitReader(zr, maxSitemapBytes))
 		if err != nil {
 			return nil, err
@@ -324,7 +325,7 @@ func (s *Syncer) syncPage(ctx context.Context, ref pageRef) string {
 	pageURL := s.Upstream.Base.ResolveReference(&url.URL{Path: ref.path})
 	pageURL.Host = s.Domains[0]
 	pageURL.Scheme = "https"
-	page := Convert(body, pageURL)
+	page := ConvertWithContentType(body, resp.Header.Get("Content-Type"), pageURL)
 
 	native := s.isNativeMD(ctx, ref.path)
 	canonical := pageURL.String()

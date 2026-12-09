@@ -215,7 +215,7 @@ func (h *Handler) serveContent(w http.ResponseWriter, r *http.Request, next cadd
 		}
 	}
 	if s.Cfg.Content.Enabled && isRead && cs.Indexed(NormalizePath(r.URL.Path)) {
-		w.Header().Add("Vary", "Accept")
+		addVaryAccept(w.Header())
 		if s.Global.Mode == config.ModeFrontProxy {
 			w.Header().Add("Link", fmt.Sprintf("<%s>; rel=\"alternate\"; type=\"text/markdown\"", content.MirrorPath(NormalizePath(r.URL.Path))))
 		}
@@ -320,6 +320,17 @@ func baseURL(r *http.Request) string {
 
 // ClientIP is exported for layers.
 func ClientIP(r *http.Request) netip.Addr { return clientIP(r) }
+
+func addVaryAccept(h http.Header) {
+	for _, v := range h.Values("Vary") {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "accept") {
+				return
+			}
+		}
+	}
+	h.Add("Vary", "Accept")
+}
 
 // statusRecorder captures the status code and byte count while preserving
 // streaming (Flush) and connection hijacking.

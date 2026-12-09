@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"regexp"
 	"sort"
@@ -93,10 +94,11 @@ type AuditOptions struct {
 var aiBots = []string{"GPTBot", "OAI-SearchBot", "ChatGPT-User", "ClaudeBot", "Claude-User", "PerplexityBot", "Google-Extended", "Applebot-Extended", "CCBot"}
 
 type fetched struct {
-	status int
-	header http.Header
-	body   []byte
-	err    error
+	status   int
+	header   http.Header
+	body     []byte
+	finalURL *url.URL
+	err      error
 }
 
 type auditor struct {
@@ -126,7 +128,7 @@ func (a *auditor) get(path string, hdr map[string]string) *fetched {
 		}
 		var resp *http.Response
 		if resp, err = a.client.Do(req); err == nil {
-			f.status, f.header = resp.StatusCode, resp.Header
+			f.status, f.header, f.finalURL = resp.StatusCode, resp.Header, resp.Request.URL
 			f.body, _ = io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 			resp.Body.Close()
 		}
@@ -197,6 +199,14 @@ func RunAudit(ctx context.Context, rawURL string, o AuditOptions) (*AuditReport,
 	if home.err != nil {
 		return nil, fmt.Errorf("cannot fetch %s: %w", u, home.err)
 	}
+	if home.finalURL != nil && (home.finalURL.Scheme == "https" || home.finalURL.Scheme == "http") && home.finalURL.Host != "" {
+		if !strings.EqualFold(home.finalURL.Host, a.base.Host) || home.finalURL.Scheme != a.base.Scheme {
+			a.base = &url.URL{Scheme: home.finalURL.Scheme, Host: home.finalURL.Host, Path: "/"}
+			u = a.base
+			r.URL = u.String()
+			a.cache = map[string]*fetched{}
+		}
+	}
 
 	// Transport.
 	if u.Scheme == "https" {
@@ -239,8 +249,9 @@ func RunAudit(ctx context.Context, rawURL string, o AuditOptions) (*AuditReport,
 
 	// Content layer.
 	llms := a.get("/llms.txt", nil)
+	llmsBody := bytes.TrimPrefix(llms.body, []byte{0xEF, 0xBB, 0xBF})
 	switch {
-	case llms.ok() && bytes.HasPrefix(bytes.TrimSpace(llms.body), []byte("# ")):
+	case llms.ok() && bytes.HasPrefix(bytes.TrimSpace(llmsBody), []byte("# ")):
 		add(AuditCheck{ID: "llms_txt", Title: "/llms.txt", Status: StatusPass, Detail: fmt.Sprintf("%d bytes", len(llms.body)), Profiles: docsish, Weight: 3})
 	case llms.ok():
 		add(AuditCheck{ID: "llms_txt", Title: "/llms.txt", Status: StatusWarn, Detail: "present but does not start with an H1 title (\"# Name\")", Profiles: docsish, Weight: 3,
@@ -332,7 +343,8 @@ func RunAudit(ctx context.Context, rawURL string, o AuditOptions) (*AuditReport,
 	// Tools: OpenAPI and MCP.
 	openapi := ""
 	for _, p := range []string{"/openapi.json", "/openapi.yaml", "/.well-known/openapi.json", "/api/openapi.json", "/swagger.json"} {
-		if f := a.get(p, nil); f.ok() && (bytes.Contains(f.body, []byte(`"openapi"`)) || bytes.Contains(f.body, []byte("openapi:")) || bytes.Contains(f.body, []byte(`"swagger"`))) {
+		if f := a.get(p, nil); f.ok() && !strings.Contains(f.ctype(), "html") &&
+			(bytes.Contains(f.body, []byte(`"openapi"`)) || bytes.Contains(f.body, []byte("openapi:")) || bytes.Contains(f.body, []byte(`"swagger"`))) {
 			openapi = p
 			break
 		}
@@ -567,7 +579,7 @@ func runAudit(args []string, out io.Writer) int {
 	if tr, ok := client.Transport.(*http.Transport); ok && *insecure {
 		tr = tr.Clone()
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // explicit operator opt-in for local test beds
-		client = &http.Client{Timeout: client.Timeout, Transport: tr, CheckRedirect: client.CheckRedirect}
+		client = &http.Client{Timeout: client.Timeout, Transport: tr, CheckRedirect: client.CheckRedirect, Jar: client.Jar}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
@@ -589,10 +601,12 @@ func runAudit(args []string, out io.Writer) int {
 // AuditClient returns the HTTP client for audits. By default only public
 // addresses are reachable (the target may redirect anywhere). Tests replace it.
 var AuditClient = func(allowPrivate bool) *http.Client {
+	jar, _ := cookiejar.New(nil)
 	if allowPrivate {
-		return &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: nil}}
+		return &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: nil}, Jar: jar}
 	}
-	c := netguard.Client(netguard.Options{Timeout: 15 * time.Second, AllowHTTP: true})
+	c := netguard.Client(netguard.Options{Timeout: 15 * time.Second, AllowHTTP: true, MaxRedirects: 10})
+	c.Jar = jar
 	return c
 }
 

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"net/url"
 	"regexp"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	htmltomd "github.com/JohannesKaufmann/html-to-markdown/v2"
 	"github.com/JohannesKaufmann/html-to-markdown/v2/converter"
 	"golang.org/x/net/html"
+	"golang.org/x/net/html/charset"
 )
 
 // Render statuses stored in resources.render_status.
@@ -36,7 +38,7 @@ type Page struct {
 
 var (
 	spaRootRe  = regexp.MustCompile(`(?i)<div[^>]+id=["'](root|app|__next|__nuxt|svelte|q-app|ember-application)["'][^>]*>\s*</div>`)
-	noscriptRe = regexp.MustCompile(`(?is)<noscript[^>]*>.*?(enable|requires?)\s+javascript.*?</noscript>`)
+	noscriptRe = regexp.MustCompile("(?is)<noscript[^>]*>.*?(?:(?:enable|requires?)\\s+javascript|javascript.{0,12}(?:\u6709\u52b9|\u5fc5\u8981)).*?</noscript>")
 	multiNL    = regexp.MustCompile(`\n{3,}`)
 )
 
@@ -45,8 +47,17 @@ var (
 const minTextRunes = 200
 
 // Convert turns an HTML document into a Page. It never touches the network: the
-// readability parser runs on the already fetched bytes.
+// readability parser runs on the already fetched bytes. Non-UTF-8 encodings
+// declared in HTML meta tags (such as Shift_JIS or EUC-JP) are decoded to UTF-8.
 func Convert(body []byte, pageURL *url.URL) Page {
+	return ConvertWithContentType(body, "", pageURL)
+}
+
+// ConvertWithContentType turns an HTML document into a Page, using contentType
+// (for example "text/html; charset=Shift_JIS") and HTML meta tags to decode
+// legacy character sets to UTF-8 before parsing.
+func ConvertWithContentType(body []byte, contentType string, pageURL *url.URL) Page {
+	body = decodeHTMLToUTF8(body, contentType)
 	doc, err := html.Parse(bytes.NewReader(body))
 	if err != nil {
 		return Page{Status: StatusParseErr}
@@ -150,8 +161,9 @@ func extractMeta(doc *html.Node) pageMeta {
 					m.title = n.FirstChild.Data
 				}
 			case "meta":
-				name := strings.ToLower(attr(n, "name") + attr(n, "property"))
-				if (name == "description" || name == "og:description") && m.description == "" {
+				name := strings.ToLower(strings.TrimSpace(attr(n, "name")))
+				prop := strings.ToLower(strings.TrimSpace(attr(n, "property")))
+				if (name == "description" || prop == "og:description") && m.description == "" {
 					m.description = attr(n, "content")
 				}
 			case "link":
@@ -227,4 +239,19 @@ func truncateRunes(s string, n int) string {
 func Hash(b []byte) string {
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:])
+}
+
+func decodeHTMLToUTF8(body []byte, contentType string) []byte {
+	if len(body) == 0 {
+		return body
+	}
+	r, err := charset.NewReader(bytes.NewReader(body), contentType)
+	if err != nil {
+		return body
+	}
+	dec, err := io.ReadAll(io.LimitReader(r, int64(len(body))*4+4096))
+	if err != nil || len(dec) == 0 {
+		return body
+	}
+	return dec
 }

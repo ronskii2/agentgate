@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 var errNoSection = errors.New("no such section")
@@ -156,7 +158,12 @@ func (s *Service) buildFull(ctx context.Context, baseURL, section string) ([]byt
 		b.WriteString("\n---\n\n## Not included\n\n")
 		if section == "" {
 			b.WriteString("This file is capped in size. Per-section files:\n\n")
+			secs := make([]string, 0, len(sections))
 			for sec := range sections {
+				secs = append(secs, sec)
+			}
+			sort.Strings(secs)
+			for _, sec := range secs {
 				fmt.Fprintf(&b, "- %s/llms-%s.txt\n", baseURL, sec)
 			}
 			b.WriteString("\n")
@@ -174,9 +181,21 @@ func (s *Service) buildFull(ctx context.Context, baseURL, section string) ([]byt
 	}
 	out := b.Bytes()
 	if len(out) > s.MaxFullBytes {
-		out = out[:s.MaxFullBytes]
+		out = truncateUTF8Bytes(out, s.MaxFullBytes)
 	}
 	return out, nil
+}
+
+// truncateUTF8Bytes caps b to at most max bytes without splitting a multi-byte UTF-8 rune.
+func truncateUTF8Bytes(b []byte, max int) []byte {
+	if len(b) <= max {
+		return b
+	}
+	n := max
+	for n > 0 && !utf8.RuneStart(b[n]) {
+		n--
+	}
+	return b[:n]
 }
 
 func sectionTitle(s string) string {

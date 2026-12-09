@@ -254,10 +254,14 @@ location ~ \.md$ {
 # Also ensure normal HTML responses carry "Vary: Accept" and a Link header in your
 # public "location /" block:
 #     add_header Vary "Accept" always;
-#     add_header Link "<$uri.md>; rel=\"alternate\"; type=\"text/markdown\"" always;
+#     add_header Link "</llms.txt>; rel=\"alternate\"; type=\"text/plain\"" always;
 location @agentgate_md {
     proxy_pass http://{{.P.SidecarListen}};
     include /etc/nginx/snippets/agentgate-proxy.conf;
+    # Strip upstream copies before re-adding defensively so headers are never duplicated.
+    proxy_hide_header CDN-Cache-Control;
+    proxy_hide_header Cache-Control;
+    proxy_hide_header Vary;
     add_header CDN-Cache-Control "no-store" always;
     add_header Cache-Control "private, no-store" always;
     add_header Vary "Accept" always;
@@ -314,8 +318,8 @@ RequestHeader unset X-AgentGate-Internal-Bypass
 # Markdown variants must never be cached by a CDN (SPEC §5.2).
 Header always merge Vary "Accept"
 Header always set CDN-Cache-Control "no-store" "expr=%{resp:Content-Type} =~ m#^text/markdown#"
-# Advertise Markdown alternative on HTML pages (SPEC §3.1).
-Header always add Link "<%{REQUEST_URI}e.md>; rel=\"alternate\"; type=\"text/markdown\"" "expr=%{resp:Content-Type} =~ m#^text/html#"
+# Advertise llms.txt on HTML pages (SPEC §3.1; avoids broken </.md> links on "/" or trailing-slash URLs).
+Header always add Link "</llms.txt>; rel=\"alternate\"; type=\"text/plain\"" "expr=%{resp:Content-Type} =~ m#^text/html#"
 </IfModule>
 `))
 

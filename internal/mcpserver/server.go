@@ -82,8 +82,12 @@ func newLayer(_ caddy.Context, s *gateway.Site) (gateway.Layer, error) {
 	if title == "" && len(s.Cfg.Domains) > 0 {
 		title = s.Cfg.Domains[0]
 	}
+	instructions := "Tools of " + title + "."
+	if s.Cfg.X402.Enabled {
+		instructions += " Paid tools return an x402 PaymentRequired result; retry with _meta[\"x402/payment\"]."
+	}
 	l.srv = mcp.NewServer(&mcp.Implementation{Name: "agentgate", Title: title, Version: Version}, &mcp.ServerOptions{
-		Instructions: "Tools of " + title + ". Paid tools return an x402 PaymentRequired result; retry with _meta[\"x402/payment\"].",
+		Instructions: instructions,
 	})
 	if s.Cfg.Content.Enabled {
 		l.addBuiltinDocs()
@@ -742,7 +746,7 @@ func (l *Layer) addBuiltinDocs() {
 	l.builtins["search_docs"] = true
 	l.builtins["get_doc"] = true
 	l.srv.AddTool(&mcp.Tool{Name: "search_docs", Description: l.describe("search_docs", "Full-text search over the site's public documentation and pages. Returns titles, URLs of the Markdown versions and snippets."),
-		InputSchema: searchSchema, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
+		InputSchema: searchSchema, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true}},
 		l.wrap("search_docs", func(_ context.Context, cc *callCtx, raw json.RawMessage) (runner, *mcp.CallToolResult) {
 			a, bad := parseSearch(raw)
 			if bad != nil {
@@ -754,7 +758,7 @@ func (l *Layer) addBuiltinDocs() {
 		}))
 	l.srv.AddTool(&mcp.Tool{Name: "get_doc", Description: l.describe("get_doc", "Fetch the Markdown version of a public page by its path (for example /docs/intro)."),
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}}, "required": []string{"path"}},
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true}},
 		l.wrap("get_doc", func(_ context.Context, _ *callCtx, raw json.RawMessage) (runner, *mcp.CallToolResult) {
 			var a struct {
 				Path string `json:"path"`
@@ -793,11 +797,49 @@ func docCandidates(p string) []string {
 	return out
 }
 
+func escapeLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
+func makeSnippet(body, term string, maxRunes int) string {
+	clean := strings.Join(strings.Fields(body), " ")
+	runes := []rune(clean)
+	if len(runes) <= maxRunes {
+		return clean
+	}
+	lowerClean := strings.ToLower(clean)
+	lowerTerm := strings.ToLower(term)
+	idx := strings.Index(lowerClean, lowerTerm)
+	if idx < 0 {
+		return string(runes[:maxRunes]) + "…"
+	}
+	runeStart := len([]rune(lowerClean[:idx]))
+	start := runeStart - maxRunes/4
+	if start < 0 {
+		start = 0
+	}
+	end := start + maxRunes
+	if end > len(runes) {
+		end = len(runes)
+	}
+	prefix := ""
+	if start > 0 {
+		prefix = "…"
+	}
+	suffix := ""
+	if end < len(runes) {
+		suffix = "…"
+	}
+	return prefix + string(runes[start:end]) + suffix
+}
+
 func (l *Layer) searchDocs(ctx context.Context, cc *callCtx, a searchArgs) *mcp.CallToolResult {
-	q := ftsQuery(a.Query)
-	if q == "" {
+	toks := ftsTokenRe.FindAllString(a.Query, 12)
+	if len(toks) == 0 {
 		return textResult("query has no searchable terms", true)
 	}
+	q := ftsQuery(a.Query)
 	rows, err := l.site.DB.QueryContext(ctx, `SELECT r.path, r.title, r.summary, r.section, snippet(resources_fts, 3, '', '', '…', 24)
 		FROM resources_fts JOIN resources r ON r.id = resources_fts.rowid
 		WHERE resources_fts MATCH ? AND r.render_status = 'ok' AND r.access_policy = 'public'
@@ -815,7 +857,7 @@ func (l *Layer) searchDocs(ctx context.Context, cc *callCtx, a searchArgs) *mcp.
 		Summary     string `json:"summary"`
 		Snippet     string `json:"snippet"`
 	}
-	var hits []hit
+	hits := []hit{}
 	var md strings.Builder
 	for rows.Next() {
 		if len(hits) >= a.Limit {
@@ -834,6 +876,42 @@ func (l *Layer) searchDocs(ctx context.Context, cc *callCtx, a searchArgs) *mcp.
 		hits = append(hits, h)
 		fmt.Fprintf(&md, "- [%s](%s): %s\n", h.Title, h.MarkdownURL, h.Snippet)
 	}
+	// Fallback for non-space-delimited scripts (Japanese/Chinese/Korean) where
+	// SQLite's unicode61 FTS5 tokenizer indexes whole clauses as a single token.
+	if len(hits) == 0 {
+		conds := make([]string, 0, len(toks))
+		qargs := make([]any, 0, len(toks)*3+1)
+		for _, tok := range toks {
+			pat := "%" + escapeLike(tok) + "%"
+			conds = append(conds, `(title LIKE ? ESCAPE '\' OR summary LIKE ? ESCAPE '\' OR markdown_body LIKE ? ESCAPE '\')`)
+			qargs = append(qargs, pat, pat, pat)
+		}
+		qargs = append(qargs, a.Limit*3)
+		sqlStr := `SELECT path, title, summary, section, markdown_body FROM resources
+			WHERE render_status = 'ok' AND access_policy = 'public' AND ` + strings.Join(conds, " AND ") + `
+			ORDER BY priority DESC, path LIMIT ?`
+		if frows, ferr := l.site.DB.QueryContext(ctx, sqlStr, qargs...); ferr == nil {
+			defer frows.Close()
+			for frows.Next() {
+				if len(hits) >= a.Limit {
+					break
+				}
+				var h hit
+				var path, body string
+				if frows.Scan(&path, &h.Title, &h.Summary, &h.Section, &body) != nil {
+					continue
+				}
+				if l.site.PathPolicy(path) != "public" {
+					continue
+				}
+				h.URL = base + path
+				h.MarkdownURL = base + content.MirrorPath(path)
+				h.Snippet = makeSnippet(body, toks[0], 140)
+				hits = append(hits, h)
+				fmt.Fprintf(&md, "- [%s](%s): %s\n", h.Title, h.MarkdownURL, h.Snippet)
+			}
+		}
+	}
 	if len(hits) == 0 {
 		md.WriteString("No results.")
 	}
@@ -843,7 +921,7 @@ func (l *Layer) searchDocs(ctx context.Context, cc *callCtx, a searchArgs) *mcp.
 func (l *Layer) addBuiltinCatalog() {
 	l.builtins["search_catalog"] = true
 	l.srv.AddTool(&mcp.Tool{Name: "search_catalog", Description: l.describe("search_catalog", "Search the product catalog. Returns offers with price, availability and product URL."),
-		InputSchema: searchSchema, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
+		InputSchema: searchSchema, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true}},
 		l.wrap("search_catalog", func(_ context.Context, _ *callCtx, raw json.RawMessage) (runner, *mcp.CallToolResult) {
 			a, bad := parseSearch(raw)
 			if bad != nil {
@@ -856,10 +934,11 @@ func (l *Layer) addBuiltinCatalog() {
 }
 
 func (l *Layer) searchCatalog(ctx context.Context, a searchArgs) *mcp.CallToolResult {
-	q := ftsQuery(a.Query)
-	if q == "" {
+	toks := ftsTokenRe.FindAllString(a.Query, 12)
+	if len(toks) == 0 {
 		return textResult("query has no searchable terms", true)
 	}
+	q := ftsQuery(a.Query)
 	rows, err := l.site.DB.QueryContext(ctx, `SELECT o.offer_id, coalesce(o.sku, ''), o.title, o.price_minor, o.currency, o.availability, o.fulfillment_kind, o.source_url
 		FROM offers_fts JOIN offers o ON o.id = offers_fts.rowid WHERE offers_fts MATCH ? ORDER BY bm25(offers_fts) LIMIT ?`, q, a.Limit)
 	if err != nil {
@@ -876,7 +955,7 @@ func (l *Layer) searchCatalog(ctx context.Context, a searchArgs) *mcp.CallToolRe
 		Fulfillment  string `json:"fulfillment_kind"`
 		URL          string `json:"url"`
 	}
-	var out []offer
+	out := []offer{}
 	var md strings.Builder
 	for rows.Next() {
 		var o offer
@@ -885,6 +964,30 @@ func (l *Layer) searchCatalog(ctx context.Context, a searchArgs) *mcp.CallToolRe
 		}
 		out = append(out, o)
 		fmt.Fprintf(&md, "- %s (%s): %d %s minor units, %s — %s\n", o.Title, o.OfferID, o.PriceMinor, o.Currency, o.Availability, o.URL)
+	}
+	// Fallback substring search for CJK/non-space-delimited queries.
+	if len(out) == 0 {
+		conds := make([]string, 0, len(toks))
+		qargs := make([]any, 0, len(toks)*5+1)
+		for _, tok := range toks {
+			pat := "%" + escapeLike(tok) + "%"
+			conds = append(conds, `(title LIKE ? ESCAPE '\' OR description LIKE ? ESCAPE '\' OR coalesce(brand, '') LIKE ? ESCAPE '\' OR coalesce(category, '') LIKE ? ESCAPE '\' OR coalesce(sku, '') LIKE ? ESCAPE '\')`)
+			qargs = append(qargs, pat, pat, pat, pat, pat)
+		}
+		qargs = append(qargs, a.Limit)
+		sqlStr := `SELECT offer_id, coalesce(sku, ''), title, price_minor, currency, availability, fulfillment_kind, source_url
+			FROM offers WHERE ` + strings.Join(conds, " AND ") + ` ORDER BY id LIMIT ?`
+		if frows, ferr := l.site.DB.QueryContext(ctx, sqlStr, qargs...); ferr == nil {
+			defer frows.Close()
+			for frows.Next() {
+				var o offer
+				if frows.Scan(&o.OfferID, &o.SKU, &o.Title, &o.PriceMinor, &o.Currency, &o.Availability, &o.Fulfillment, &o.URL) != nil {
+					continue
+				}
+				out = append(out, o)
+				fmt.Fprintf(&md, "- %s (%s): %d %s minor units, %s — %s\n", o.Title, o.OfferID, o.PriceMinor, o.Currency, o.Availability, o.URL)
+			}
+		}
 	}
 	if len(out) == 0 {
 		md.WriteString("No results.")

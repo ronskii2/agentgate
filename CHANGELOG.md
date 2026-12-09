@@ -2,6 +2,16 @@
 
 All notable changes to AgentGate are documented in this file.
 
+## [1.0.1] - 2026-12-09
+
+### Fixed
+- **Japanese / CJK search in MCP (`search_docs`, `search_catalog`):** Added an escaped `LIKE` substring fallback when SQLite FTS5 (`unicode61`) returns no hits on non-space-delimited Japanese/Chinese/Korean text, and ensured empty `structuredContent` arrays serialize as `[]` instead of `null`.
+- **MCP read-only `instructions` & tool hints:** Only mention x402 paid tool retry instructions when `x402.enabled` is true; mark read-only built-in tools (`search_docs`, `get_doc`, `search_catalog`) with `IdempotentHint: true`.
+- **Legacy HTML encodings & metadata (`internal/content`):** Decode non-UTF-8 pages (such as Shift-JIS / CP932 and EUC-JP) via `golang.org/x/net/html/charset` using both `Content-Type` and HTML `<meta>` declarations; fix `extractMeta` dropping `<meta name="description" property="og:description">`; detect Japanese `<noscript>` CSR shells.
+- **Deterministic & UTF-8-safe `/llms-full.txt`:** Sort per-section links in the overflow footer and truncate at valid UTF-8 rune boundaries so multi-byte characters are never split at `max_full_bytes`.
+- **Canonical redirects, cookies, BOM & HTML filtering in `agentgate audit`:** Update the canonical audit host after initial `/` redirects (e.g. `example.com` → `www.example.com`) so sitemaps and JSON-LD sampling no longer fail as off-site; attach a cookie jar and allow up to 10 redirects; strip UTF-8 BOM on `/llms.txt`; ignore `text/html` SPA fallbacks when probing OpenAPI paths.
+- **Sidecar header hygiene (`Nginx`, `Apache`, `gateway`):** Add `proxy_hide_header` for `Cache-Control`, `CDN-Cache-Control`, and `Vary` in Nginx `location @agentgate_md` and deduplicate `Vary: Accept` in `gateway.Handler`; switch Apache HTML `Link` header from `<%{REQUEST_URI}e.md>` (which emitted `</.md>` on `/` and trailing-slash paths) to `</llms.txt>`.
+
 ## [1.0.0] - 2026-12-04
 
 ### Added

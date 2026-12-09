@@ -95,3 +95,53 @@ func TestAuditReadsGzipSitemapAndFixedOpenAPIHint(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditCanonicalRedirectBOMAndHTMLOpenAPIRejection(t *testing.T) {
+	// Canonical host (simulates www.example.com).
+	canon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/robots.txt":
+			_, _ = w.Write([]byte("User-agent: *\nSitemap: http://" + r.Host + "/sitemap.xml\n"))
+		case "/sitemap.xml":
+			_, _ = w.Write([]byte(`<urlset><url><loc>http://` + r.Host + `/docs/intro</loc></url></urlset>`))
+		case "/llms.txt":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = w.Write(append([]byte{0xEF, 0xBB, 0xBF}, []byte("# Canonical Site\n")...))
+		case "/openapi.json":
+			// SPA fallback returning HTML 200 mentioning "openapi" must NOT pass OpenAPI check.
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><body>docs about "openapi" 3.1</body></html>`))
+		default:
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html><body>ok</body></html>"))
+		}
+	}))
+	defer canon.Close()
+
+	// Apex host redirecting "/" to canonical host (simulates example.com -> www.example.com).
+	apex := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, canon.URL+r.URL.RequestURI(), http.StatusMovedPermanently)
+	}))
+	defer apex.Close()
+
+	rep, err := RunAudit(context.Background(), apex.URL, AuditOptions{Client: apex.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(rep.URL, canon.URL) {
+		t.Fatalf("expected canonical URL %s, got %s", canon.URL, rep.URL)
+	}
+	byID := map[string]AuditCheck{}
+	for _, c := range rep.Checks {
+		byID[c.ID] = c
+	}
+	if byID["sitemap"].Status != StatusPass {
+		t.Errorf("sitemap failed after canonical redirect: %+v", byID["sitemap"])
+	}
+	if byID["llms_txt"].Status != StatusPass {
+		t.Errorf("UTF-8 BOM /llms.txt should pass: %+v", byID["llms_txt"])
+	}
+	if byID["openapi"].Status == StatusPass {
+		t.Errorf("HTML SPA fallback falsely passed OpenAPI check: %+v", byID["openapi"])
+	}
+}

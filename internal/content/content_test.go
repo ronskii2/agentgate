@@ -78,3 +78,41 @@ func TestPaths(t *testing.T) {
 		t.Error("bad llms path accepted")
 	}
 }
+
+func TestConvertShiftJISDualMetaAndJapaneseCSR(t *testing.T) {
+	u, _ := url.Parse("https://jp.example.test/guide")
+	jpDesc := "\u4e8c\u91cd\u5c5e\u6027\u306e\u8aac\u660e"
+	jpBody := "\u65e5\u672c\u8a9e\u306e\u672c\u6587\u30c6\u30ad\u30b9\u30c8\u3067\u3059\u3002"
+	jpTitle := "\u30c6\u30b9\u30c8"
+	// Dual name+property meta tag must preserve description.
+	dualMeta := `<!doctype html><html lang="ja"><head><title>` + jpTitle + `</title><meta name="description" property="og:description" content="` + jpDesc + `"></head><body><article><h1>` + jpTitle + `</h1><p>` + strings.Repeat(jpBody, 20) + `</p></article></body></html>`
+	p := Convert([]byte(dualMeta), u)
+	if p.Status != StatusOK || p.Summary != jpDesc {
+		t.Fatalf("dual meta failed: status=%s summary=%q", p.Status, p.Summary)
+	}
+
+	// Shift_JIS encoded Japanese HTML ("Nihongo Tesuto").
+	jpWordUTF8 := "\u65e5\u672c\u8a9e\u30c6\u30b9\u30c8"
+	sjisWord := []byte{0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA, 0x83, 0x65, 0x83, 0x58, 0x83, 0x67}
+	var sjisDoc []byte
+	sjisDoc = append(sjisDoc, []byte(`<html><head><meta charset="Shift_JIS"><title>`)...)
+	sjisDoc = append(sjisDoc, sjisWord...)
+	sjisDoc = append(sjisDoc, []byte(`</title></head><body><article><h1>`)...)
+	sjisDoc = append(sjisDoc, sjisWord...)
+	sjisDoc = append(sjisDoc, []byte(`</h1><p>`)...)
+	for i := 0; i < 30; i++ {
+		sjisDoc = append(sjisDoc, sjisWord...)
+		sjisDoc = append(sjisDoc, ' ')
+	}
+	sjisDoc = append(sjisDoc, []byte(`</p></article></body></html>`)...)
+	ps := ConvertWithContentType(sjisDoc, "text/html; charset=Shift_JIS", u)
+	if ps.Status != StatusOK || !strings.Contains(ps.Title, jpWordUTF8) || !strings.Contains(ps.Markdown, jpWordUTF8) {
+		t.Fatalf("Shift_JIS decode failed: status=%s title=%q md=%q", ps.Status, ps.Title, ps.Markdown)
+	}
+
+	// Japanese noscript CSR shell ("JavaScript wo yuukou ni shite kudasai").
+	jpCSR := `<html><body><noscript>JavaScript` + "\u3092\u6709\u52b9\u306b\u3057\u3066\u304f\u3060\u3055\u3044\u3002" + `</noscript><div id="mount"></div></body></html>`
+	if pc := Convert([]byte(jpCSR), u); pc.Status != StatusCSRShell {
+		t.Fatalf("Japanese CSR shell not detected: status=%s", pc.Status)
+	}
+}

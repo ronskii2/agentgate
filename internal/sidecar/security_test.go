@@ -33,6 +33,26 @@ func TestApacheAndLiteSpeedHardening(t *testing.T) {
 		if srv == "apache" && strings.Contains(out, "(or a .htaccess file)") {
 			t.Errorf("apache snippet must not recommend .htaccess with ProxyPreserveHost")
 		}
+		if srv == "apache" && strings.Contains(out, "%{REQUEST_URI}e.md") {
+			t.Errorf("apache snippet must not emit broken </.md> Link header via %%{REQUEST_URI}e.md")
+		}
+	}
+}
+
+func TestNginxSidecarHidesDuplicateUpstreamHeaders(t *testing.T) {
+	files, err := GenerateFiles(Params{
+		Server:  "nginx",
+		Domains: []string{"shop.example.test"},
+		MCPPath: "/mcp",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	locs := files["agentgate-locations.conf"]
+	for _, want := range []string{"proxy_hide_header CDN-Cache-Control;", "proxy_hide_header Cache-Control;", "proxy_hide_header Vary;"} {
+		if !strings.Contains(locs, want) {
+			t.Errorf("nginx @agentgate_md missing %q:\n%s", want, locs)
+		}
 	}
 }
 
